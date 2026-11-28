@@ -36,3 +36,16 @@ groups:
         annotations:
           summary: "Spike in Cedar policy denials on Keelway gateway"
           description: "Policy denial rate is {{ $value | printf \"%.2f\" }}/s over the last 5m on {{ $labels.instance }}."
+
+      # Spike-only intent: rate>1/s for 10m is a starting point, not calibrated
+      # against production traffic — operators should tune per deployment.
+      # Note: expired-token requests count into denied_auth, so routine
+      # session-expiry noise inflates this signal relative to attack traffic.
+      - alert: KeelwayAuthDenySpike
+        expr: rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in HTTP authentication denials on Keelway gateway"
+          description: "Auth denial rate is {{ $value | printf \"%.2f\" }}/s over the last 5m on {{ $labels.instance }} (includes expired-token traffic)."
