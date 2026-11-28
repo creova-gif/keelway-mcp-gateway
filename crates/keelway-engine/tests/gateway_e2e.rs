@@ -2715,7 +2715,17 @@ async fn http_auth_failures_increment_denied_auth_metric() -> Result<(), Keelway
 
     let dir = tempdir()?;
     let tape_path = dir.path().join("auth-metrics-tape.jsonl");
-    let hs256_secret = "super-secret-hs256-signing-key-at-least-32-bytes";
+    let jwt_signing = "fixture-hs256-signing-material-0123456789";
+    let jwt = Some(JwtConfig {
+        issuer: "https://idp.example.com".to_owned(),
+        audience: "keelway-gw".to_owned(),
+        hs256_secret: Some("secret://jwt_hs256".to_owned()),
+        ed25519_public_key_hex: None,
+        jwks_url: None,
+        org_claim: "org_id".to_owned(),
+        agent_claim: "agent_id".to_owned(),
+        roles_claim: "roles".to_owned(),
+    });
     let cfg = GatewayConfig {
         bind_addr: "127.0.0.1:0".to_owned(),
         tape_path: tape_path.clone(),
@@ -2723,23 +2733,14 @@ async fn http_auth_failures_increment_denied_auth_metric() -> Result<(), Keelway
             org_id: "acme".to_owned(),
             agent_id: "agent-a".to_owned(),
             roles: vec!["p10-approver".to_owned()],
-            token_ref: Some("secret-a".to_owned()),
+            token_ref: Some("tok-deny".to_owned()),
         }],
-        jwt_auth: Some(JwtConfig {
-            issuer: "https://idp.example.com".to_owned(),
-            audience: "keelway-gw".to_owned(),
-            hs256_secret: Some("secret://jwt_hs256".to_owned()),
-            ed25519_public_key_hex: None,
-            jwks_url: None,
-            org_claim: "org_id".to_owned(),
-            agent_claim: "agent_id".to_owned(),
-            roles_claim: "roles".to_owned(),
-        }),
+        jwt_auth: jwt,
         ..Default::default()
     };
 
     let mut secrets = HashMap::new();
-    secrets.insert("secret://jwt_hs256".to_owned(), hs256_secret.to_owned());
+    secrets.insert("secret://jwt_hs256".to_owned(), jwt_signing.to_owned());
     let engine = GatewayEngine::from_in_memory(cfg, "permit(principal, action, resource);")?;
     let router = engine.build_test_http_router(tape_path.clone(), &MapSecrets(secrets))?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -2800,7 +2801,7 @@ async fn http_auth_failures_increment_denied_auth_metric() -> Result<(), Keelway
             "agent_id": "jwt-agent",
             "roles": ["p10-approver"]
         }),
-        &EncodingKey::from_secret(hs256_secret.as_bytes()),
+        &EncodingKey::from_secret(jwt_signing.as_bytes()),
     )
     .map_err(|e| KeelwayError::Auth(e.to_string()))?;
     let resp_expired = client
