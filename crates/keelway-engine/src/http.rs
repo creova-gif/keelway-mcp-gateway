@@ -131,20 +131,30 @@ async fn events_sse_handler(
 ) -> Response {
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some((principal, exp)) = runtime.authenticate_bearer_with_exp(auth_header).await else {
-        return (
+        return deny_response(
+            &runtime,
+            None,
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthenticated" })),
+            "/events",
+            "unauthenticated",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     };
     if let Some(exp_ts) = exp
         && Utc::now().timestamp().max(0) as u64 >= exp_ts
     {
-        return (
+        return deny_response(
+            &runtime,
+            Some(&principal),
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "token expired" })),
+            "/events",
+            "token expired",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     }
     let org_id = principal.org_id.clone();
     let rx_owned = runtime.metrics.subscribe();
@@ -217,6 +227,66 @@ async fn events_sse_handler(
         .into_response()
 }
 
+/// Shared deny path for HTTP auth/authorization failures. Counts the deny
+/// (401 -> `denied_auth`, 403 -> `denied_policy`), appends a best-effort Deny
+/// receipt — warn-on-append, the deny stays fail-closed even when the tape
+/// write fails — and builds the response with optional extra headers
+/// (e.g. `x-trace-id` on /mcp).
+async fn deny_response(
+    runtime: &GatewayRuntime,
+    principal: Option<&Principal>,
+    status: StatusCode,
+    tool: &str,
+    reason: &str,
+    extra_headers: &[(&'static str, String)],
+    provenance: Option<Value>,
+) -> Response {
+    match status {
+        StatusCode::UNAUTHORIZED => runtime.metrics.inc_calls_denied_auth(),
+        StatusCode::FORBIDDEN => runtime.metrics.inc_calls_denied_policy(),
+        _ => {}
+    }
+    let policy_digest = runtime.policy.current_digest();
+    let receipt = UnsealedReceipt {
+        timestamp: Utc::now(),
+        org_id: principal
+            .map(|p| p.org_id.clone())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        agent_id: principal
+            .map(|p| p.agent_id.clone())
+            .unwrap_or_else(|| "unauthenticated".to_owned()),
+        server: "gateway".to_owned(),
+        tool: tool.to_owned(),
+        redacted_args: Value::Null,
+        redacted_fields: vec![],
+        decision: Decision::Deny,
+        explanation: Explanation {
+            decision: Decision::Deny,
+            rule_ids: vec![],
+            validator_outcomes: vec![],
+            reason: reason.to_owned(),
+            policy_digest: policy_digest.clone(),
+        },
+        policy_digest,
+        state: ReceiptState::Blocked,
+        outcome: None,
+        provenance,
+    };
+    if let Err(err) = runtime.tape.append(receipt).await {
+        tracing::warn!(error = %err, reason, "failed to append HTTP deny receipt");
+    }
+    let mut resp = (status, Json(json!({ "error": reason }))).into_response();
+    for (name, value) in extra_headers {
+        if let (Ok(n), Ok(v)) = (
+            name.parse::<axum::http::HeaderName>(),
+            HeaderValue::from_str(value),
+        ) {
+            resp.headers_mut().insert(n, v);
+        }
+    }
+    resp
+}
+
 fn has_p10_approver_role(principal: &Principal) -> bool {
     principal
         .roles
@@ -230,18 +300,28 @@ async fn p10_pending_handler(
 ) -> Response {
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some(principal) = runtime.authenticate_bearer_async(auth_header).await else {
-        return (
+        return deny_response(
+            &runtime,
+            None,
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthenticated" })),
+            "/p10/pending",
+            "unauthenticated",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     };
     if !has_p10_approver_role(&principal) {
-        return (
+        return deny_response(
+            &runtime,
+            Some(&principal),
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "p10-approver or admin role required" })),
+            "/p10/pending",
+            "p10-approver or admin role required",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     }
     let pending: Vec<_> = runtime
         .p10
@@ -265,18 +345,28 @@ async fn p10_resolve_handler(
 ) -> Response {
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some(principal) = runtime.authenticate_bearer_async(auth_header).await else {
-        return (
+        return deny_response(
+            &runtime,
+            None,
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthenticated" })),
+            "/p10/resolve",
+            "unauthenticated",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     };
     if !has_p10_approver_role(&principal) {
-        return (
+        return deny_response(
+            &runtime,
+            Some(&principal),
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "p10-approver or admin role required" })),
+            "/p10/resolve",
+            "p10-approver or admin role required",
+            &[],
+            None,
         )
-            .into_response();
+        .await;
     }
     match runtime.p10.resolve(
         &body.approval_id,
@@ -286,7 +376,16 @@ async fn p10_resolve_handler(
     ) {
         Ok(()) => (StatusCode::OK, Json(json!({ "resolved": true }))).into_response(),
         Err(KeelwayError::Auth(msg)) => {
-            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+            deny_response(
+                &runtime,
+                Some(&principal),
+                StatusCode::FORBIDDEN,
+                "/p10/resolve",
+                &msg,
+                &[],
+                None,
+            )
+            .await
         }
         Err(e) => (
             StatusCode::NOT_FOUND,
@@ -305,41 +404,21 @@ async fn http_mcp_handler(
         extract_or_generate_trace_id(headers.get("traceparent").and_then(|v| v.to_str().ok()));
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some(principal) = runtime.authenticate_bearer_async(auth_header).await else {
-        // Record unauthenticated DENY receipt (best-effort; always return 401 fail-closed)
-        let _ = runtime
-            .tape
-            .append(UnsealedReceipt {
-                timestamp: Utc::now(),
-                org_id: "unknown".to_owned(),
-                agent_id: "unauthenticated".to_owned(),
-                server: "gateway".to_owned(),
-                tool: body
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                redacted_args: Value::Null,
-                redacted_fields: vec![],
-                decision: Decision::Deny,
-                explanation: Explanation {
-                    decision: Decision::Deny,
-                    rule_ids: vec![],
-                    validator_outcomes: vec![],
-                    reason: "unauthenticated".to_owned(),
-                    policy_digest: runtime.policy.current_digest(),
-                },
-                policy_digest: runtime.policy.current_digest(),
-                state: ReceiptState::Blocked,
-                outcome: None,
-                provenance: Some(json!({ "trace_id": trace_id })),
-            })
-            .await;
-        return (
+        let tool = body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        return deny_response(
+            &runtime,
+            None,
             StatusCode::UNAUTHORIZED,
-            [("x-trace-id", trace_id)],
-            Json(json!({ "error": "unauthenticated" })),
+            &tool,
+            "unauthenticated",
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
-            .into_response();
+        .await;
     };
 
     let is_notification = body.get("id").is_none();

@@ -42,7 +42,7 @@ Keelway MCP Gateway is a high-assurance security and governance proxy for Model 
 - **M4A (MCP Resources/Prompts & CLI Keygen) — Shipped (v0.3.0):**
   - Policy evaluation, egress scrubbing, and audit tape coverage extended beyond `tools/call` to MCP `ping`, `resources/*`, and `prompts/*` primitives.
   - `keelway keygen` CLI command for generating Ed25519 signing keypairs.
-- **M4B (OIDC/JWT Principal Federation) — In Progress:**
+- **M4B (OIDC/JWT Principal Federation & Discovery) — Shipped (v0.3.0):**
   - Cryptographic bearer principal authentication with external IdP JWKS verification.
   - Declared MCP `resources/list` and `prompts/list` discovery.
 - **mTLS Principal Identity Binding (Planned):** Mutual TLS client identity binding for federated principals.

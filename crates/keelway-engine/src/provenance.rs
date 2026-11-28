@@ -83,6 +83,12 @@ impl TapeSigner {
         message: &[u8],
         signature_hex: &str,
     ) -> Result<(), KeelwayError> {
+        let verifying_key = Self::verifying_key_from_hex(verifying_key_hex)?;
+        Self::verify_with_key(&verifying_key, message, signature_hex)
+    }
+
+    /// Parses a hex-encoded 32-byte Ed25519 verifying (public) key.
+    pub fn verifying_key_from_hex(verifying_key_hex: &str) -> Result<VerifyingKey, KeelwayError> {
         let vk_bytes = hex::decode(verifying_key_hex.trim())
             .map_err(|e| KeelwayError::Tape(format!("invalid verifying key hex: {e}")))?;
         let vk_arr: [u8; 32] = vk_bytes.as_slice().try_into().map_err(|_| {
@@ -91,14 +97,20 @@ impl TapeSigner {
                 vk_bytes.len()
             ))
         })?;
-        let verifying_key = VerifyingKey::from_bytes(&vk_arr)
-            .map_err(|e| KeelwayError::Tape(format!("invalid Ed25519 verifying key: {e}")))?;
+        VerifyingKey::from_bytes(&vk_arr)
+            .map_err(|e| KeelwayError::Tape(format!("invalid Ed25519 verifying key: {e}")))
+    }
 
+    /// Verifies a hex-encoded Ed25519 signature against a parsed `verifying_key` and `message`.
+    pub fn verify_with_key(
+        verifying_key: &VerifyingKey,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> Result<(), KeelwayError> {
         let sig_bytes = hex::decode(signature_hex.trim())
             .map_err(|e| KeelwayError::Tape(format!("invalid signature hex: {e}")))?;
         let signature = Signature::from_slice(&sig_bytes)
             .map_err(|e| KeelwayError::Tape(format!("invalid Ed25519 signature: {e}")))?;
-
         verifying_key
             .verify(message, &signature)
             .map_err(|e| KeelwayError::Tape(format!("Ed25519 signature verification failed: {e}")))

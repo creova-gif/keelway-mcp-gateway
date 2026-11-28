@@ -1,15 +1,19 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use keelway_engine::{
-    Decision, ExecutionOutcome, GatewayEngine, PolicyTestCase, ReplayVerdict, UpstreamTransport,
-    core::GatewayConfig, validate_server_alias,
+    ChainVerifier, Decision, ExecutionOutcome, GatewayEngine, PolicyTestCase, Receipt,
+    ReplayVerdict, UpstreamTransport, core::GatewayConfig, provenance::TapeSigner,
+    validate_server_alias,
 };
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -134,6 +138,12 @@ enum TraceAction {
         /// Filter printed receipts by execution outcome
         #[arg(long, value_enum)]
         outcome: Option<TraceOutcomeFilter>,
+        /// Output verified summary and matching receipts as JSON
+        #[arg(long)]
+        json: bool,
+        /// Keep polling the tape for appended receipts (tail -f semantics)
+        #[arg(long)]
+        follow: bool,
     },
 }
 
@@ -337,17 +347,33 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     trace_id,
                     decision,
                     outcome,
+                    json,
+                    follow,
                 },
         } => {
-            inspect_tape_to_writer(
-                &tape,
-                public_key.as_deref(),
-                tail,
-                trace_id.as_deref(),
-                decision,
-                outcome,
-                &mut std::io::stdout(),
-            )?;
+            if follow {
+                inspect_tape_follow(
+                    &tape,
+                    public_key.as_deref(),
+                    tail,
+                    trace_id.as_deref(),
+                    decision,
+                    outcome,
+                    json,
+                    &mut std::io::stdout(),
+                )?;
+            } else {
+                inspect_tape_to_writer(
+                    &tape,
+                    public_key.as_deref(),
+                    tail,
+                    trace_id.as_deref(),
+                    decision,
+                    outcome,
+                    json,
+                    &mut std::io::stdout(),
+                )?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Replay {
@@ -436,7 +462,82 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
+fn receipt_trace_id(r: &Receipt) -> Option<&str> {
+    r.provenance
+        .as_ref()
+        .and_then(|p| p.get("trace_id"))
+        .and_then(|v| v.as_str())
+}
+
+fn receipt_matches(
+    r: &Receipt,
+    trace_id: Option<&str>,
+    decision: Option<TraceDecisionFilter>,
+    outcome: Option<TraceOutcomeFilter>,
+) -> bool {
+    if let Some(target_trace_id) = trace_id
+        && receipt_trace_id(r).is_none_or(|tid| !tid.eq_ignore_ascii_case(target_trace_id))
+    {
+        return false;
+    }
+    if let Some(target_decision) = decision
+        && !target_decision.matches(r.decision)
+    {
+        return false;
+    }
+    if let Some(target_outcome) = outcome
+        && !target_outcome.matches(r.decision, r.state, r.outcome)
+    {
+        return false;
+    }
+    true
+}
+
+fn format_receipt_line(r: &Receipt) -> String {
+    let badge = match r.decision {
+        Decision::Allow => "ALLOWED",
+        Decision::Deny => "BLOCKED",
+    };
+    let trace_snippet = match receipt_trace_id(r) {
+        Some(tid) => format!(" trace={tid}"),
+        None => String::new(),
+    };
+    let outcome_snippet = match r.outcome {
+        Some(ExecutionOutcome::Timeout) => " outcome=Timeout",
+        Some(ExecutionOutcome::Crashed) => " outcome=Crashed",
+        Some(ExecutionOutcome::Ok) | None => "",
+    };
+    format!(
+        "#{:<4} {:?} {:<26} {:<16} {:<8}{}{} | {}",
+        r.seq,
+        r.state,
+        format!("{}.{}", r.server, r.tool),
+        r.agent_id,
+        badge,
+        trace_snippet,
+        outcome_snippet,
+        r.explanation.reason
+    )
+}
+
+fn emit_follow_receipt(
+    out: &mut impl Write,
+    r: &Receipt,
+    json_output: bool,
+) -> std::io::Result<()> {
+    if json_output {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({"type": "receipt", "receipt": r})
+        )
+    } else {
+        writeln!(out, "{}", format_receipt_line(r))
+    }
+}
+
 /// Streams and verifies every receipt in `tape`, filtering and tailing formatted lines to `out`.
+#[allow(clippy::too_many_arguments)]
 fn inspect_tape_to_writer(
     tape: &Path,
     public_key: Option<&str>,
@@ -444,75 +545,44 @@ fn inspect_tape_to_writer(
     trace_id: Option<&str>,
     decision: Option<TraceDecisionFilter>,
     outcome: Option<TraceOutcomeFilter>,
+    json_output: bool,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut tail_buf = tail.map(|n| VecDeque::with_capacity(n.min(1024)));
-    let verification = GatewayEngine::inspect_tape(tape, |r| {
-        if let Some(vk) = public_key {
-            let sig_hex = r
-                .provenance
-                .as_ref()
-                .and_then(|p| p.get("signature_hex"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    keelway_engine::core::KeelwayError::Tape(format!(
-                        "missing Ed25519 provenance signature at seq {}",
-                        r.seq
-                    ))
-                })?;
-            keelway_engine::provenance::TapeSigner::verify_hex(
-                vk,
-                r.entry_hash.as_bytes(),
-                sig_hex,
-            )?;
-        }
-
-        let receipt_trace_id = r
-            .provenance
-            .as_ref()
-            .and_then(|p| p.get("trace_id"))
-            .and_then(|v| v.as_str());
-
-        if let Some(target_trace_id) = trace_id
-            && receipt_trace_id.is_none_or(|tid| !tid.eq_ignore_ascii_case(target_trace_id))
-        {
-            return Ok(());
-        }
-        if let Some(target_decision) = decision
-            && !target_decision.matches(r.decision)
-        {
-            return Ok(());
-        }
-        if let Some(target_outcome) = outcome
-            && !target_outcome.matches(r.decision, r.state, r.outcome)
-        {
+    let mut matched_count = 0u64;
+    let mut json_receipts = if json_output && tail.is_none() {
+        Some(Vec::new())
+    } else {
+        None
+    };
+    let mut json_tail_buf = if json_output {
+        tail.map(|n| VecDeque::with_capacity(n.min(1024)))
+    } else {
+        None
+    };
+    let verification = GatewayEngine::inspect_tape_with_key(tape, public_key, |r| {
+        if !receipt_matches(&r, trace_id, decision, outcome) {
             return Ok(());
         }
 
-        let badge = match r.decision {
-            Decision::Allow => "ALLOWED",
-            Decision::Deny => "BLOCKED",
-        };
-        let trace_snippet = match receipt_trace_id {
-            Some(tid) => format!(" trace={tid}"),
-            None => String::new(),
-        };
-        let outcome_snippet = match r.outcome {
-            Some(ExecutionOutcome::Timeout) => " outcome=Timeout",
-            Some(ExecutionOutcome::Crashed) => " outcome=Crashed",
-            Some(ExecutionOutcome::Ok) | None => "",
-        };
-        let line = format!(
-            "#{:<4} {:?} {:<26} {:<16} {:<8}{}{} | {}",
-            r.seq,
-            r.state,
-            format!("{}.{}", r.server, r.tool),
-            r.agent_id,
-            badge,
-            trace_snippet,
-            outcome_snippet,
-            r.explanation.reason
-        );
+        if json_output {
+            matched_count += 1;
+            if let Some(limit) = tail {
+                if limit > 0
+                    && let Some(ref mut buf) = json_tail_buf
+                {
+                    if buf.len() == limit {
+                        buf.pop_front();
+                    }
+                    buf.push_back(r.clone());
+                }
+            } else if let Some(ref mut vec) = json_receipts {
+                vec.push(r.clone());
+            }
+            return Ok(());
+        }
+
+        let line = format_receipt_line(&r);
 
         if let Some(limit) = tail {
             if limit > 0
@@ -528,6 +598,23 @@ fn inspect_tape_to_writer(
         }
         Ok(())
     })?;
+
+    if json_output {
+        let receipts: Vec<_> = match json_tail_buf {
+            Some(buf) => buf.into_iter().collect(),
+            None => json_receipts.unwrap_or_default(),
+        };
+        let payload = serde_json::json!({
+            "verified_count": verification.count,
+            "matched_count": matched_count,
+            "public_key_provided": public_key.is_some(),
+            "head_hash": verification.head_hash,
+            "receipts": receipts,
+        });
+        serde_json::to_writer_pretty(&mut *out, &payload)?;
+        writeln!(out)?;
+        return Ok(());
+    }
 
     if let Some(buf) = tail_buf {
         for line in buf {
@@ -551,6 +638,156 @@ fn inspect_tape_to_writer(
         )?;
     }
     Ok(())
+}
+
+/// Live tail: verifies the tape snapshot then keeps polling (~250ms) for
+/// appended receipts, emitting each verified receipt as it lands. A torn
+/// trailing line is held until it completes; file shrink/truncation/rotation
+/// is a chain-break error; SIGINT emits a summary and exits 0 (SIGTERM keeps
+/// default termination — standard tail behavior).
+#[allow(clippy::too_many_arguments)]
+fn inspect_tape_follow(
+    tape: &Path,
+    public_key: Option<&str>,
+    tail: Option<usize>,
+    trace_id: Option<&str>,
+    decision: Option<TraceDecisionFilter>,
+    outcome: Option<TraceOutcomeFilter>,
+    json_output: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vk = public_key
+        .map(TapeSigner::verifying_key_from_hex)
+        .transpose()?;
+    let mut verifier = ChainVerifier::from_genesis(vk);
+    let mut file = fs::File::open(tape).map_err(|e| {
+        keelway_engine::core::KeelwayError::Tape(format!(
+            "failed to open tape '{}': {e}",
+            tape.display()
+        ))
+    })?;
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut offset = 0u64;
+    let mut matched_count = 0u64;
+    let mut tail_buf = tail.map(|n| VecDeque::with_capacity(n.min(1024)));
+    let mut first_poll = true;
+
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            let (count, head_hash) = verifier.cursor();
+            if json_output {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({
+                        "type": "summary",
+                        "verified_count": count,
+                        "matched_count": matched_count,
+                        "public_key_provided": public_key.is_some(),
+                        "head_hash": head_hash,
+                    })
+                )?;
+            } else if public_key.is_some() {
+                writeln!(
+                    out,
+                    "tape #{count} chain and Ed25519 signatures verified (head: {})",
+                    &head_hash[..16.min(head_hash.len())]
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "tape #{count} chain verified (head: {})",
+                    &head_hash[..16.min(head_hash.len())]
+                )?;
+            }
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            let rotated = match fs::metadata(tape) {
+                Ok(m) => m.ino() != file.metadata()?.ino(),
+                Err(_) => true,
+            };
+            if rotated {
+                return Err(follow_error(
+                    out,
+                    json_output,
+                    &format!("tape '{}' rotated or removed", tape.display()),
+                ));
+            }
+        }
+        if file.metadata()?.len() < offset {
+            return Err(follow_error(
+                out,
+                json_output,
+                &format!("tape '{}' truncated", tape.display()),
+            ));
+        }
+
+        file.seek(SeekFrom::Start(offset))?;
+        let mut chunk = Vec::new();
+        offset += file.read_to_end(&mut chunk)? as u64;
+        pending.extend_from_slice(&chunk);
+
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+            match verifier.feed(&line) {
+                Ok(Some(r)) => {
+                    if !receipt_matches(&r, trace_id, decision, outcome) {
+                        continue;
+                    }
+                    matched_count += 1;
+                    match (tail_buf.as_mut(), tail) {
+                        (Some(buf), Some(limit)) => {
+                            if limit > 0 {
+                                if buf.len() == limit {
+                                    buf.pop_front();
+                                }
+                                buf.push_back(r);
+                            }
+                        }
+                        _ => emit_follow_receipt(out, &r, json_output)?,
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(follow_error(out, json_output, &e.to_string())),
+            }
+        }
+
+        if first_poll {
+            first_poll = false;
+            if let Some(buf) = tail_buf.take() {
+                for r in buf {
+                    emit_follow_receipt(out, &r, json_output)?;
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Emits the follow-mode error line (json only) and returns the error for
+/// nonzero exit — fail-closed, same as batch.
+fn follow_error(
+    out: &mut impl Write,
+    json_output: bool,
+    reason: &str,
+) -> Box<dyn std::error::Error> {
+    if json_output {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({"type": "error", "reason": reason})
+        );
+    }
+    keelway_engine::core::KeelwayError::Tape(reason.to_owned()).into()
 }
 
 struct DoctorCheck {
@@ -1502,6 +1739,7 @@ mod tests {
             Some("trace-a"),
             Some(TraceDecisionFilter::Deny),
             None,
+            false,
             &mut out,
         )?;
         let output = String::from_utf8(out)?;
@@ -1514,11 +1752,79 @@ mod tests {
 
         // 3. --tail 0 prints no receipt lines, still verifies full chain
         let mut zero_out = Vec::new();
-        inspect_tape_to_writer(&tape, None, Some(0), None, None, None, &mut zero_out)?;
+        inspect_tape_to_writer(&tape, None, Some(0), None, None, None, false, &mut zero_out)?;
         let zero_output = String::from_utf8(zero_out)?;
         assert!(!zero_output.contains("allow-a-1"));
         assert!(!zero_output.contains("deny-a-4"));
         assert!(zero_output.contains("tape #4 chain verified"));
+
+        // 4. --json outputs structured JSON summary and matching receipts
+        let mut json_out = Vec::new();
+        inspect_tape_to_writer(
+            &tape,
+            Some(&vk_hex),
+            Some(1),
+            Some("trace-a"),
+            Some(TraceDecisionFilter::Deny),
+            None,
+            true,
+            &mut json_out,
+        )?;
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out)?;
+        assert_eq!(parsed["verified_count"], 4);
+        // matched_count is pre-tail: trace-a+deny matches receipts 2 and 4
+        assert_eq!(parsed["matched_count"], 2);
+        assert_eq!(parsed["public_key_provided"], true);
+        assert!(parsed["head_hash"].is_string());
+        let receipts = parsed["receipts"]
+            .as_array()
+            .ok_or("expected receipts array")?;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["explanation"]["reason"], "deny-a-4");
+
+        // 5. --json --tail 0 emits zero receipts but counts all matches
+        let mut json_zero = Vec::new();
+        inspect_tape_to_writer(&tape, None, Some(0), None, None, None, true, &mut json_zero)?;
+        let parsed_zero: serde_json::Value = serde_json::from_slice(&json_zero)?;
+        assert_eq!(parsed_zero["verified_count"], 4);
+        assert_eq!(parsed_zero["matched_count"], 4);
+        assert_eq!(parsed_zero["public_key_provided"], false);
+        assert_eq!(parsed_zero["receipts"].as_array().map(Vec::len), Some(0));
+
+        // 6. --json --tail 2 caps emitted receipts at 2, matched_count stays pre-tail
+        let mut json_tail = Vec::new();
+        inspect_tape_to_writer(&tape, None, Some(2), None, None, None, true, &mut json_tail)?;
+        let parsed_tail: serde_json::Value = serde_json::from_slice(&json_tail)?;
+        assert_eq!(parsed_tail["matched_count"], 4);
+        let tail_receipts = parsed_tail["receipts"]
+            .as_array()
+            .ok_or("expected receipts array")?;
+        assert_eq!(tail_receipts.len(), 2);
+        assert_eq!(tail_receipts[0]["explanation"]["reason"], "deny-b-3");
+        assert_eq!(tail_receipts[1]["explanation"]["reason"], "deny-a-4");
+
+        // 7. Chain break mid-tape: nothing lands on stdout (buffered emit)
+        let corrupt = dir.join("corrupt-tape.jsonl");
+        let mut corrupt_lines = String::new();
+        for (i, line) in fs::read_to_string(&tape)?.lines().enumerate() {
+            if i == 1 {
+                corrupt_lines.push_str(&line.replacen("deny-a-2", "deny-XX-2", 1));
+            } else {
+                corrupt_lines.push_str(line);
+            }
+            corrupt_lines.push('\n');
+        }
+        fs::write(&corrupt, corrupt_lines)?;
+        let mut fail_out = Vec::new();
+        assert!(
+            inspect_tape_to_writer(&corrupt, None, None, None, None, None, true, &mut fail_out)
+                .is_err()
+        );
+        assert!(
+            fail_out.is_empty(),
+            "expected empty stdout on verification failure, got:\n{}",
+            String::from_utf8_lossy(&fail_out)
+        );
 
         Ok(())
     }
@@ -1613,6 +1919,7 @@ mod tests {
             None,
             None,
             Some(TraceOutcomeFilter::Timeout),
+            false,
             &mut timeout_out,
         )?;
         let timeout_output = String::from_utf8(timeout_out)?;
@@ -1631,6 +1938,7 @@ mod tests {
             None,
             None,
             Some(TraceOutcomeFilter::Crashed),
+            false,
             &mut crashed_out,
         )?;
         let crashed_output = String::from_utf8(crashed_out)?;

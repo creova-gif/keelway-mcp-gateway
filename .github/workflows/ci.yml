@@ -33,3 +33,15 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install promtool
+        run: |
+          curl -sSfL https://github.com/prometheus/prometheus/releases/download/v3.2.1/prometheus-3.2.1.linux-amd64.tar.gz \
+            | tar xz prometheus-3.2.1.linux-amd64/promtool
+          sudo install prometheus-3.2.1.linux-amd64/promtool /usr/local/bin/promtool
+      - name: Validate alert rules
+        run: promtool check rules deploy/alerts.yml
