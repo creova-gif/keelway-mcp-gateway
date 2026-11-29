@@ -114,7 +114,7 @@ impl TapeWriter {
                         // catch_unwind so a panic mid-batch can't bypass the
                         // exit drain below — queued fire-and-forget receipts
                         // must still be counted on deny_lost.
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             rt.block_on(run_writer_loop(
                                 file,
                                 initial_seq,
@@ -125,6 +125,14 @@ impl TapeWriter {
                                 &thread_deny_lost,
                             ));
                         }));
+                        if let Err(panic) = caught {
+                            let msg = panic
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                            tracing::error!(panic = %msg, "tape writer thread panicked");
+                        }
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "tape writer runtime build failed");
@@ -133,6 +141,9 @@ impl TapeWriter {
                 // Exit drain (normal, panic, or runtime-build failure): any
                 // deny receipt still queued was accepted by try_append but
                 // will never persist — count it so the metric is complete.
+                // close() first so a try_send in flight lands Closed (counted
+                // by the caller) instead of slipping past the drain.
+                deny_rx.close();
                 while let Ok(cmd) = deny_rx.try_recv() {
                     if cmd.ack.is_none() {
                         note_deny_lost(&thread_deny_lost);

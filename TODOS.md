@@ -11,11 +11,6 @@
 
 ## Deferred from /plan-eng-review on fix/http-auth-metrics-and-trace-json (2026-11-28)
 
-- **Extract `InspectArgs` struct** (eng-review TODO 1): pull the ~9 inline
-  `trace inspect` flag fields (crates/keelway-cli/src/main.rs:122-139) into a
-  struct so `inspect_tape_to_writer` drops `#[allow(clippy::too_many_arguments)]`.
-  Starting point: `TraceAction::Inspect` variant fields + `run()` call site.
-
 - **Calibrate `KeelwayAuthDenySpike` threshold** (eng-review TODO 2): revisit
   `rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1` once real traffic
   baseline exists. Currently copied, not calibrated — annotation in
