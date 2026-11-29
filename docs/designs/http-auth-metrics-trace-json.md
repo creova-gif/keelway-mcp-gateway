@@ -3,6 +3,9 @@
 Promoted from a `/plan-ceo-review` plan (SCOPE EXPANSION mode) on 2026-11-28.
 Branch: `fix/http-auth-metrics-and-trace-json` · Base: `main`
 Status: APPROVED (all decisions D1–D13 resolved; eng review pending)
+Delivery split (approved ED6): PR1 ships everything except §4 —
+`--follow`, its NDJSON surface, the state machine, and the
+resumable-verifier refactor are deferred to the follow-up PR2.
 
 ## Problem Statement
 
@@ -51,13 +54,23 @@ was human-only output — not scriptable.
 
 ### 2. Deny-receipt parity (D11)
 
-- Best-effort `tape.append(UnsealedReceipt{...decision: Deny, reason:
+- Best-effort `tape.try_append(UnsealedReceipt{...decision: Deny, reason:
   "unauthenticated", org_id: "unknown", agent_id: "unauthenticated",
   provenance: {trace_id}})` at the /events, /p10/pending, /p10/resolve 401
-  sites — the same block /mcp already runs (http.rs:312-337); `tool` = route
-  label ("events", "p10-pending", "p10-resolve").
-- Best-effort but NOT silent: log `warn!` with trace_id on append error; the
-  401 is still returned regardless.
+  sites — the same block /mcp already runs; `tool` = route label
+  ("/events", "/p10/pending", "/p10/resolve").
+- Drop semantics (post-review): deny receipts ride a dedicated bounded deny
+  channel (256 slots) drained best-effort — capped per fsync batch after
+  durable receipts — so a credential spray can neither backpressure request
+  handling nor occupy durable-channel slots. A full or dead channel drops
+  the receipt and increments `keelway_deny_receipts_dropped_total`
+  (`KeelwayDenyReceiptsDropped` alert); warn logging is sampled. Receipts
+  lost after a successful enqueue (seal/write/fsync failure on the writer
+  thread) are counted on the writer-side `deny_lost` tally folded into the
+  same metric — fire-and-forget carries no ack, so the counter is the only
+  channel a post-queue loss can reach.
+- Best-effort but NOT silent: counted drops + sampled `warn!` with trace_id;
+  the deny is still returned regardless.
 - Required comment at all sites: "counter + receipt written directly because no
   DeniedAuth LiveConsoleEvent is emitted here" — prevents a future double-count
   if such an event is ever wired.
@@ -73,16 +86,17 @@ receipts}`.
   pre-tail; `public_key_provided` replaces `signatures_verified` (it reports
   key presence — a bad signature aborts before output, so the old field could
   only ever be true).
-- **Two-pass implementation** (resolves streaming ⊥ error contract):
-  - Pass 1: `inspect_tape` verification only → verified_count / matched_count /
-    head_hash. Never emit during verification: a mid-tape chain break must not
-    leave a partial array on stdout.
-  - Pass 2: re-run `stream_receipts` capped at `verified_count` receipts and
-    emit into the JSON array — O(1) memory, 2x tape I/O. The re-run hash chain
-    catches ALL in-prefix divergence (appends, shrinks, same-length in-place
-    mutation); a short file surfaces as a count mismatch; emit aborts to the
-    error contract on any divergence. Appends after pass 1 are `--follow`'s
-    job — snapshot semantics by design.
+- **Two-pass staged emit** (supersedes ED4's single-pass buffer, per review):
+  - Pass 1 verifies the chain and counts; pass 2 re-verifies while staging
+    matched receipts (or a bounded `VecDeque` under `--tail`) into a private
+    buffer, then writes the whole payload to stdout **only after** pass 2
+    completes and the count/head match pass 1 — nothing on stdout on chain
+    break or live-tape divergence, error contract preserved.
+  - Trade-offs: text (`--json` off) streams O(1) per line; `--json` memory is
+    O(matched receipts) — buffer-to-stdout is the only way to honor
+    nothing-on-stdout-on-failure. `--tail N` bounds the buffer at N.
+    Appends between passes are detected via count/head divergence and abort
+    with an error (no partial output); `--follow`'s job is live tailing.
 - Error contract: verification failure → KeelwayError on stderr, nonzero exit,
   **nothing on stdout**. Emit-phase transport failure (non-EPIPE write error)
   → stderr + nonzero, partial output possible — a distinct, documented class.
@@ -96,7 +110,7 @@ receipts}`.
   never counted — the metric measures auth decisions, not raw auth-rejection
   traffic.
 
-### 4. `trace inspect --follow` (P5 + D9 + D13)
+### 4. `trace inspect --follow` (P5 + D9 + D13) — DEFERRED to PR2
 
 - **Engine change**: refactor tape.rs to expose resumable verifier state
   (`expected_seq` / `expected_prev` + signer) so --follow verifies each

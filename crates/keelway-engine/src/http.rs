@@ -120,7 +120,7 @@ async fn metrics_handler(State(runtime): State<Arc<GatewayRuntime>>) -> Response
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        runtime.metrics.render_prometheus(),
+        runtime.metrics.render_prometheus(runtime.tape.deny_lost()),
     )
         .into_response()
 }
@@ -129,6 +129,8 @@ async fn events_sse_handler(
     State(runtime): State<Arc<GatewayRuntime>>,
     headers: HeaderMap,
 ) -> Response {
+    let trace_id =
+        extract_or_generate_trace_id(headers.get("traceparent").and_then(|v| v.to_str().ok()));
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some((principal, exp)) = runtime.authenticate_bearer_with_exp(auth_header).await else {
         return deny_response(
@@ -137,8 +139,8 @@ async fn events_sse_handler(
             StatusCode::UNAUTHORIZED,
             "/events",
             "unauthenticated",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     };
@@ -151,8 +153,8 @@ async fn events_sse_handler(
             StatusCode::UNAUTHORIZED,
             "/events",
             "token expired",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     }
@@ -241,12 +243,20 @@ async fn deny_response(
     extra_headers: &[(&'static str, String)],
     provenance: Option<Value>,
 ) -> Response {
+    // counter + receipt written directly because no DeniedAuth LiveConsoleEvent
+    // is emitted here — prevents a future double-count if such an event is
+    // ever wired through the console bus (outside-voice F8).
     match status {
         StatusCode::UNAUTHORIZED => runtime.metrics.inc_calls_denied_auth(),
         StatusCode::FORBIDDEN => runtime.metrics.inc_calls_denied_policy(),
         _ => {}
     }
     let policy_digest = runtime.policy.current_digest();
+    let receipt_trace_id = provenance
+        .as_ref()
+        .and_then(|p| p.get("trace_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     let receipt = UnsealedReceipt {
         timestamp: Utc::now(),
         org_id: principal
@@ -262,7 +272,9 @@ async fn deny_response(
         decision: Decision::Deny,
         explanation: Explanation {
             decision: Decision::Deny,
-            rule_ids: vec![],
+            // lifecycle marker (not a Cedar rule): keeps replay_tape from
+            // re-evaluating HTTP-layer denies as policy CHANGED entries.
+            rule_ids: vec!["http_auth_deny".to_owned()],
             validator_outcomes: vec![],
             reason: reason.to_owned(),
             policy_digest: policy_digest.clone(),
@@ -272,8 +284,25 @@ async fn deny_response(
         outcome: None,
         provenance,
     };
-    if let Err(err) = runtime.tape.append(receipt).await {
-        tracing::warn!(error = %err, reason, "failed to append HTTP deny receipt");
+    match runtime.tape.try_append(receipt) {
+        Ok(true) => {}
+        result => {
+            // Both Full (Ok(false)) and Closed (Err) lose the receipt — count
+            // either. Warn is sampled (1st, then every 64th) so a sustained
+            // deny flood can't amplify into unbounded log volume.
+            let total = runtime.metrics.inc_deny_receipts_dropped();
+            if total == 1 || total % 64 == 0 {
+                match result {
+                    Ok(false) => {
+                        tracing::warn!(reason, tool, trace_id = ?receipt_trace_id, dropped_total = total, "tape deny channel full — HTTP deny receipt dropped");
+                    }
+                    Err(ref err) => {
+                        tracing::warn!(error = %err, reason, tool, trace_id = ?receipt_trace_id, dropped_total = total, "failed to append HTTP deny receipt");
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
     }
     let mut resp = (status, Json(json!({ "error": reason }))).into_response();
     for (name, value) in extra_headers {
@@ -298,6 +327,8 @@ async fn p10_pending_handler(
     State(runtime): State<Arc<GatewayRuntime>>,
     headers: HeaderMap,
 ) -> Response {
+    let trace_id =
+        extract_or_generate_trace_id(headers.get("traceparent").and_then(|v| v.to_str().ok()));
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some(principal) = runtime.authenticate_bearer_async(auth_header).await else {
         return deny_response(
@@ -306,8 +337,8 @@ async fn p10_pending_handler(
             StatusCode::UNAUTHORIZED,
             "/p10/pending",
             "unauthenticated",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     };
@@ -318,8 +349,8 @@ async fn p10_pending_handler(
             StatusCode::FORBIDDEN,
             "/p10/pending",
             "p10-approver or admin role required",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     }
@@ -343,6 +374,8 @@ async fn p10_resolve_handler(
     headers: HeaderMap,
     Json(body): Json<P10ResolveBody>,
 ) -> Response {
+    let trace_id =
+        extract_or_generate_trace_id(headers.get("traceparent").and_then(|v| v.to_str().ok()));
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let Some(principal) = runtime.authenticate_bearer_async(auth_header).await else {
         return deny_response(
@@ -351,8 +384,8 @@ async fn p10_resolve_handler(
             StatusCode::UNAUTHORIZED,
             "/p10/resolve",
             "unauthenticated",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     };
@@ -363,8 +396,8 @@ async fn p10_resolve_handler(
             StatusCode::FORBIDDEN,
             "/p10/resolve",
             "p10-approver or admin role required",
-            &[],
-            None,
+            &[("x-trace-id", trace_id.clone())],
+            Some(json!({ "trace_id": trace_id })),
         )
         .await;
     }
@@ -382,8 +415,8 @@ async fn p10_resolve_handler(
                 StatusCode::FORBIDDEN,
                 "/p10/resolve",
                 &msg,
-                &[],
-                None,
+                &[("x-trace-id", trace_id.clone())],
+                Some(json!({ "trace_id": trace_id })),
             )
             .await
         }
@@ -429,4 +462,324 @@ async fn http_mcp_handler(
         return (StatusCode::ACCEPTED, [("x-trace-id", trace_id)]).into_response();
     }
     (StatusCode::OK, [("x-trace-id", trace_id)], Json(resp)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::GatewayConfig;
+    use crate::policy::PolicyEngine;
+    use crate::secrets::DefaultSecretProvider;
+    use crate::tape::{TapeWriter, stream_receipts};
+    use std::sync::atomic::Ordering;
+
+    fn build_runtime()
+    -> Result<(GatewayRuntime, tempfile::TempDir, std::path::PathBuf), KeelwayError> {
+        let config = GatewayConfig::default();
+        let policy = Arc::new(PolicyEngine::from_config_and_cedar(&config, "")?);
+        let dir = tempfile::tempdir()?;
+        let tape_path = dir.path().join("tape.jsonl");
+        let tape = TapeWriter::open(tape_path.clone())?;
+        let runtime = GatewayRuntime::build(&config, policy, tape, &DefaultSecretProvider, false)?;
+        Ok((runtime, dir, tape_path))
+    }
+
+    // Value: protects=deny_response contract: status→denied_* counter, catch-all
+    // increments neither, Blocked/DENY receipts, error body,
+    // extra-header skip, provenance; fails_when=a deny misses its counter
+    // increment, counts a non-401/403 status, misattributes a receipt, or lets a
+    // bad header break the deny; why_new=e2e asserts counters/status only, so
+    // receipt fields, body, catch-all arm, header-skip and HTTP-unreachable
+    // 401+principal live only here; seam=none; no_claim=green does not prove
+    // call-site wiring (e2e covers that) or fail-closed behavior on tape-write
+    // failure (no fault-injection seam exists).
+    #[tokio::test]
+    async fn deny_response_counts_outcomes_and_attributes_principal() -> Result<(), KeelwayError> {
+        let (runtime, _dir, tape_path) = build_runtime()?;
+        let principal = Principal {
+            org_id: "acme".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            roles: vec!["dev".to_owned()],
+        };
+
+        // 401 attributed to an authenticated principal — the /events intra-request
+        // expiry site. Unreachable deterministically over HTTP because the JWT layer
+        // rejects expired tokens before the handler's exp guard runs.
+        let resp = deny_response(
+            &runtime,
+            Some(&principal),
+            StatusCode::UNAUTHORIZED,
+            "/events",
+            "token expired",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            0
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .map_err(|e| KeelwayError::Mcp(format!("body read failed: {e}")))?;
+        let body_json: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body_json["error"], "token expired");
+
+        // 401 unauthenticated with an extra header and provenance — the /mcp site shape.
+        let resp = deny_response(
+            &runtime,
+            None,
+            StatusCode::UNAUTHORIZED,
+            "tools/call",
+            "unauthenticated",
+            &[("x-trace-id", "abc123".to_owned())],
+            Some(json!({ "trace_id": "abc123" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get("x-trace-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("abc123")
+        );
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            0
+        );
+
+        // 403 attributed to an authenticated principal — the /p10/* deny sites.
+        let resp = deny_response(
+            &runtime,
+            Some(&principal),
+            StatusCode::FORBIDDEN,
+            "/p10/pending",
+            "p10-approver or admin role required",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 2);
+
+        // Non-401/403 status hits the `_` arm: the deny still returns and still
+        // appends its receipt, but neither denied_* counter moves — a status the
+        // deny taxonomy doesn't know must not corrupt the auth/policy metrics.
+        let resp = deny_response(
+            &runtime,
+            None,
+            StatusCode::BAD_REQUEST,
+            "/future",
+            "defensive arm",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            1
+        );
+
+        // Malformed extra-header name/value pairs are skipped without breaking
+        // the deny, and a later valid header is still applied.
+        let resp = deny_response(
+            &runtime,
+            None,
+            StatusCode::UNAUTHORIZED,
+            "/mcp",
+            "unauthenticated",
+            &[
+                ("bad header name", "v".to_owned()),
+                ("x-bad-value", "no\nyes".to_owned()),
+                ("x-good", "yes".to_owned()),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get("bad header name").is_none());
+        assert!(resp.headers().get("x-bad-value").is_none());
+        assert_eq!(
+            resp.headers().get("x-good").and_then(|v| v.to_str().ok()),
+            Some("yes")
+        );
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            1
+        );
+
+        // Deny receipt parity: five BLOCKED/DENY receipts with the right attribution.
+        // try_append is fire-and-forget, so poll until the writer thread drains
+        // the queue before asserting on the persisted tape. A mid-write torn
+        // read is transient — retry within the deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (receipts, verified) = loop {
+            let mut receipts = Vec::new();
+            let result = stream_receipts(&tape_path, |r| {
+                receipts.push(r);
+                Ok(())
+            });
+            match result {
+                Ok(verified) if verified.count >= 5 => break (receipts, verified),
+                _ => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for deny receipts to persist"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        assert_eq!(verified.count, 5);
+        assert_eq!(receipts.len(), 5);
+        assert_eq!(receipts[0].org_id, "acme");
+        assert_eq!(receipts[0].agent_id, "agent-1");
+        assert_eq!(receipts[0].tool, "/events");
+        assert_eq!(receipts[0].explanation.reason, "token expired");
+        assert_eq!(receipts[1].org_id, "unknown");
+        assert_eq!(receipts[1].agent_id, "unauthenticated");
+        assert_eq!(receipts[1].tool, "tools/call");
+        assert_eq!(
+            receipts[1]
+                .provenance
+                .as_ref()
+                .and_then(|p| p.get("trace_id"))
+                .and_then(Value::as_str),
+            Some("abc123")
+        );
+        assert_eq!(receipts[2].org_id, "acme");
+        assert_eq!(receipts[2].agent_id, "agent-1");
+        assert_eq!(
+            receipts[2].explanation.reason,
+            "p10-approver or admin role required"
+        );
+        // The catch-all-status deny still appends its receipt despite no metric.
+        assert_eq!(receipts[3].tool, "/future");
+        assert_eq!(receipts[3].org_id, "unknown");
+        assert_eq!(receipts[3].explanation.reason, "defensive arm");
+        assert_eq!(receipts[4].tool, "/mcp");
+        assert_eq!(receipts[4].agent_id, "unauthenticated");
+        let digest = runtime.policy.current_digest();
+        for receipt in &receipts {
+            assert_eq!(receipt.decision, Decision::Deny);
+            assert_eq!(receipt.state, ReceiptState::Blocked);
+            assert_eq!(receipt.policy_digest, digest);
+            assert_eq!(receipt.explanation.policy_digest, digest);
+            assert_eq!(receipt.server, "gateway");
+        }
+        Ok(())
+    }
+
+    // Value: protects=fail-closed deny under tape-append failure — the deny
+    // response, status, and counter increment are still served when the tape
+    // append returns Err; fails_when=an append failure aborts the deny, skips
+    // the metric, or converts the 401/403 into a 5xx; why_new=no live trigger
+    // exists (the open-FD writer can't be failed from outside) so a
+    // #[cfg(test)]-only dead-channel writer drives the Err arm; seam=none;
+    // no_claim=the tracing::warn! emission itself is not captured (no
+    // subscriber installed) — asserts the deny-still-served contract, and a
+    // dead writer writes nothing so tape parity is N/A.
+    #[tokio::test]
+    async fn deny_response_survives_tape_append_failure() -> Result<(), KeelwayError> {
+        let config = GatewayConfig::default();
+        let policy = Arc::new(PolicyEngine::from_config_and_cedar(&config, "")?);
+        let runtime = GatewayRuntime::build(
+            &config,
+            policy,
+            TapeWriter::dead_for_test(),
+            &DefaultSecretProvider,
+            false,
+        )?;
+        let principal = Principal {
+            org_id: "acme".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            roles: vec!["dev".to_owned()],
+        };
+
+        let resp = deny_response(
+            &runtime,
+            Some(&principal),
+            StatusCode::FORBIDDEN,
+            "/p10/pending",
+            "p10-approver or admin role required",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 0);
+        // A dead writer loses the receipt — the drop counter surfaces it.
+        assert_eq!(
+            runtime
+                .metrics
+                .deny_receipts_dropped
+                .load(Ordering::Relaxed),
+            1
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .map_err(|e| KeelwayError::Mcp(format!("body read failed: {e}")))?;
+        let body_json: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body_json["error"], "p10-approver or admin role required");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deny_response_drops_receipt_when_tape_channel_full() -> Result<(), KeelwayError> {
+        let config = GatewayConfig::default();
+        let policy = Arc::new(PolicyEngine::from_config_and_cedar(&config, "")?);
+        let runtime = GatewayRuntime::build(
+            &config,
+            policy,
+            TapeWriter::full_for_test(),
+            &DefaultSecretProvider,
+            false,
+        )?;
+
+        let resp = deny_response(
+            &runtime,
+            None,
+            StatusCode::UNAUTHORIZED,
+            "/events",
+            "unauthenticated",
+            &[],
+            None,
+        )
+        .await;
+        // fail-closed: the 401 is still served and the deny counter increments;
+        // the dropped receipt is counted, never backpressured on.
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            runtime
+                .metrics
+                .deny_receipts_dropped
+                .load(Ordering::Relaxed),
+            1
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .map_err(|e| KeelwayError::Mcp(format!("body read failed: {e}")))?;
+        let body_json: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body_json["error"], "unauthenticated");
+        Ok(())
+    }
 }

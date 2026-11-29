@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-11-30
 
 ### Added
 - **Configurable Circuit Breaker Thresholds**: Added `circuit_breaker_failure_threshold` and `circuit_breaker_cooldown_secs` configuration fields for per-upstream circuit breakers.
@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Live Tape Tail (`keelway trace inspect --follow`)**: Added `--follow` for `tail -f`-style streaming of newly appended receipts, verified incrementally against the running hash chain (Ed25519 parity with batch when `--public-key` is set). With `--json`, emits NDJSON `{"type":"receipt"}` lines, a `{"type":"summary"}` line on SIGINT (exit 0), and a `{"type":"error"}` line plus nonzero exit on chain break or tape rotation/truncation.
 - **Structured JSON Logging (`KEELWAY_LOG_FORMAT=json`)**: Added `KEELWAY_LOG_FORMAT=json` support for machine-parseable JSON tracing logs alongside the default human-readable format.
 - **`KeelwayAuthDenySpike` Alert Rule**: Added a Prometheus alerting rule (`deploy/alerts.yml`) firing on `rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1` sustained for 10m. Note: expired-token requests count into `denied_auth`, so routine session-expiry noise inflates this signal relative to attack traffic — tune the threshold per deployment.
+- **Best-Effort Deny Receipts + `KeelwayDenyReceiptsDropped` Alert**: HTTP `401`/`403` deny receipts now enqueue on a dedicated bounded tape-writer channel via fire-and-forget `try_append` — a deny-receipt flood can no longer backpressure request handling or exhaust the shared durable-write channel (which stays isolated for awaited, fail-closed appends). Dropped receipts count via `keelway_deny_receipts_dropped_total` and alert via `KeelwayDenyReceiptsDropped` in `deploy/alerts.yml`.
 - **HTTP API Reference (`docs/API.md`)**: Added reference documentation covering gateway HTTP/JSON-RPC endpoints, authentication, and operational routes.
 - **Concurrent Multi-Principal Stress & Isolation Test**: Added `concurrent_mixed_principals_preserve_tape_chain_and_budget_isolation` in `gateway_e2e` verifying strict per-principal budget isolation and hash-chained tape integrity under concurrent mixed-principal load.
 
@@ -30,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **HTTP Authentication Denial Metrics**: Incremented `keelway_calls_total{outcome="denied_auth"}` on all HTTP `401 Unauthorized` responses and `keelway_calls_total{outcome="denied_policy"}` on all HTTP `403 Forbidden` responses across `/mcp`, `/events`, `/p10/pending`, and `/p10/resolve` — including the cross-tenant/self-approval `403` path in `p10.resolve`.
-- **Deny Receipt Parity**: Every HTTP denial (`401` and `403`) now appends a `BLOCKED`/`DENY` audit receipt (best-effort, fail-closed); previously only the unauthenticated `/mcp` path recorded one.
+- **Deny Receipt Parity**: Every HTTP denial (`401` and `403`) now appends a `BLOCKED`/`DENY` audit receipt (best-effort receipt; the deny response stays fail-closed); previously only the unauthenticated `/mcp` path recorded one.
 
 ## [0.3.0] - 2026-11-26
 

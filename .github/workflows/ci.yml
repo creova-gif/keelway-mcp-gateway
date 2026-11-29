@@ -40,8 +40,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install promtool
         run: |
-          curl -sSfL https://github.com/prometheus/prometheus/releases/download/v3.2.1/prometheus-3.2.1.linux-amd64.tar.gz \
-            | tar xz prometheus-3.2.1.linux-amd64/promtool
+          curl -sSfL -o prometheus-3.2.1.linux-amd64.tar.gz \
+            https://github.com/prometheus/prometheus/releases/download/v3.2.1/prometheus-3.2.1.linux-amd64.tar.gz
+          echo "a622e3007c9109a7f470e1433cbd29bf392596715cf7eea8b81b37fa9d26b7be  prometheus-3.2.1.linux-amd64.tar.gz" \
+            | sha256sum -c -
+          tar xzf prometheus-3.2.1.linux-amd64.tar.gz prometheus-3.2.1.linux-amd64/promtool
           sudo install prometheus-3.2.1.linux-amd64/promtool /usr/local/bin/promtool
       - name: Validate alert rules
         run: promtool check rules deploy/alerts.yml
