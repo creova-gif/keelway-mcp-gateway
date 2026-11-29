@@ -355,15 +355,22 @@ forbid(principal, action == Action::"call_tool", resource);
     )?;
     let replayed = tighter_engine.replay_tape(&tape_path)?;
     assert_eq!(replayed.len(), 4);
-    // Receipt #2 (original ALLOW for github.read_repository) is now DENY -> changed = true
-    assert_eq!(replayed[1].original_decision, Decision::Allow);
-    assert_eq!(replayed[1].replayed_verdict, ReplayVerdict::Deny);
-    assert!(replayed[1].changed);
-    // Receipt #4 (secret in validated `repo` field) -> INDETERMINATE
-    assert!(matches!(
-        replayed[3].replayed_verdict,
-        ReplayVerdict::Indeterminate { .. }
-    ));
+    // the original ALLOW for github.read_repository is now DENY -> changed = true
+    // (locate by decision, not index: deny-channel receipts may commit before
+    // or after durable-channel receipts in tape order)
+    let allow_entry = replayed
+        .iter()
+        .find(|e| e.original_decision == Decision::Allow)
+        .ok_or_else(|| KeelwayError::Mcp("missing allow receipt".into()))?;
+    assert_eq!(allow_entry.tool, "read_repository");
+    assert_eq!(allow_entry.replayed_verdict, ReplayVerdict::Deny);
+    assert!(allow_entry.changed);
+    // the receipt carrying a secret in the validated `repo` field -> INDETERMINATE
+    assert!(
+        replayed
+            .iter()
+            .any(|e| matches!(e.replayed_verdict, ReplayVerdict::Indeterminate { .. }))
+    );
 
     Ok(())
 }
