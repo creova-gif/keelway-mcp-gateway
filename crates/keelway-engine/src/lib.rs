@@ -17,7 +17,7 @@ use crate::http::build_http_router;
 use crate::mcp::{GatewayRuntime, serve_stdio_loop};
 use crate::policy::PolicyEngine;
 use crate::secrets::DefaultSecretProvider;
-use crate::tape::{ReplayEntry, TapeWriter};
+use crate::tape::ReplayEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,11 +27,12 @@ use std::sync::Arc;
 
 pub use crate::core::{
     ApprovalRule, BudgetConfig, BudgetRule, Decision, ExecutionOutcome, Explanation,
-    PrincipalConfig, Receipt, ReceiptState, ServerConfig, UpstreamTransport, ValidatorBinding,
-    ValidatorKind, ValidatorOutcome, sanitize_federated_name, validate_server_alias,
+    PrincipalConfig, Receipt, ReceiptState, ServerConfig, UnsealedReceipt, UpstreamTransport,
+    ValidatorBinding, ValidatorKind, ValidatorOutcome, sanitize_federated_name,
+    validate_server_alias,
 };
 pub use crate::secrets::{REDACTED_PLACEHOLDER, SecretProvider, SecretScrubber, StreamingScrubber};
-pub use crate::tape::{GENESIS_HASH, ReplayVerdict, TapeVerification};
+pub use crate::tape::{ChainVerifier, GENESIS_HASH, ReplayVerdict, TapeVerification, TapeWriter};
 
 /// Offline policy test case (loaded from YAML for `keelway policy test` or `attack simulate`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +235,23 @@ impl GatewayEngine {
         F: FnMut(Receipt) -> Result<(), KeelwayError>,
     {
         tape::stream_receipts(tape_path, visitor)
+    }
+
+    /// Streams verified receipts from a tape in O(1) memory, additionally
+    /// verifying the Ed25519 provenance signature on every receipt when
+    /// `verifying_key_hex` is provided.
+    pub fn inspect_tape_with_key<F>(
+        tape_path: &Path,
+        verifying_key_hex: Option<&str>,
+        visitor: F,
+    ) -> Result<TapeVerification, KeelwayError>
+    where
+        F: FnMut(Receipt) -> Result<(), KeelwayError>,
+    {
+        let vk = verifying_key_hex
+            .map(crate::provenance::TapeSigner::verifying_key_from_hex)
+            .transpose()?;
+        tape::stream_receipts_with(tape_path, tape::ChainVerifier::from_genesis(vk), visitor)
     }
 
     /// Starts the Streamable HTTP (`/mcp`) gateway server.

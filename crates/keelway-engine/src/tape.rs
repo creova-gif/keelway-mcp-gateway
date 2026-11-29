@@ -486,58 +486,65 @@ fn seal_receipt(
     Ok(receipt)
 }
 
-/// Verifies `keelway-tape.jsonl` in O(1) memory using streaming `BufReader`.
-pub fn verify_tape(path: &Path) -> Result<TapeVerification, KeelwayError> {
-    verify_tape_with_key(path, None)
+/// Resumable SHA-256 hash-chain verifier for tape lines, with optional Ed25519
+/// signature verification when a `VerifyingKey` is provided.
+///
+/// `feed()` advances the cursor only on a fully verified receipt — on any
+/// failure the cursor is unchanged, so the same verifier can resume after a
+/// transient error or a live `--follow` tail.
+pub struct ChainVerifier {
+    expected_seq: u64,
+    expected_prev: String,
+    verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    lines_read: u64,
 }
 
-/// Verifies `keelway-tape.jsonl` SHA-256 chain and, when `verifying_key_hex` is provided,
-/// verifies the Ed25519 signature on every receipt.
-pub fn verify_tape_with_key(
-    path: &Path,
-    verifying_key_hex: Option<&str>,
-) -> Result<TapeVerification, KeelwayError> {
-    stream_receipts(path, |receipt| {
-        if let Some(vk) = verifying_key_hex {
-            let sig_hex = receipt
-                .provenance
-                .as_ref()
-                .and_then(|p| p.get("signature_hex"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    KeelwayError::Tape(format!(
-                        "missing Ed25519 provenance signature at seq {}",
-                        receipt.seq
-                    ))
-                })?;
-            TapeSigner::verify_hex(vk, receipt.entry_hash.as_bytes(), sig_hex)?;
+impl ChainVerifier {
+    /// Verifier anchored at the genesis hash (next expected seq = 1).
+    pub fn from_genesis(verifying_key: Option<ed25519_dalek::VerifyingKey>) -> Self {
+        Self {
+            expected_seq: 0,
+            expected_prev: GENESIS_HASH.to_owned(),
+            verifying_key,
+            lines_read: 0,
         }
-        Ok(())
-    })
-}
+    }
 
-/// Streams receipts from `path` in O(1) memory, invoking `visitor` for each verified receipt.
-pub fn stream_receipts<F>(path: &Path, mut visitor: F) -> Result<TapeVerification, KeelwayError>
-where
-    F: FnMut(Receipt) -> Result<(), KeelwayError>,
-{
-    let file = File::open(path).map_err(|e| {
-        KeelwayError::Tape(format!("failed to open tape '{}': {e}", path.display()))
-    })?;
-    let reader = BufReader::new(file);
-    let mut expected_seq = 0u64;
-    let mut expected_prev = GENESIS_HASH.to_owned();
+    /// Resumes verification from a previously recorded `cursor()`.
+    /// `lines_read` seeds the line counter so error messages report file line
+    /// numbers rather than post-resume offsets.
+    pub fn resume(
+        expected_seq: u64,
+        expected_prev: String,
+        verifying_key: Option<ed25519_dalek::VerifyingKey>,
+        lines_read: u64,
+    ) -> Self {
+        Self {
+            expected_seq,
+            expected_prev,
+            verifying_key,
+            lines_read,
+        }
+    }
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+    /// Current `(seq, prev_hash)` cursor — the resume point for follow mode.
+    pub fn cursor(&self) -> (u64, &str) {
+        (self.expected_seq, &self.expected_prev)
+    }
+
+    /// Feeds one tape line. Blank lines are skipped (`Ok(None)`); on success the
+    /// cursor advances and the verified receipt is returned. On any failure the
+    /// cursor is unchanged.
+    pub fn feed(&mut self, line: &str) -> Result<Option<Receipt>, KeelwayError> {
+        self.lines_read += 1;
         if line.trim().is_empty() {
-            continue;
+            return Ok(None);
         }
-        let receipt: Receipt = serde_json::from_str(&line).map_err(|e| {
-            KeelwayError::Tape(format!("corrupted JSON at line {}: {e}", line_idx + 1))
+        let receipt: Receipt = serde_json::from_str(line).map_err(|e| {
+            KeelwayError::Tape(format!("corrupted JSON at line {}: {e}", self.lines_read))
         })?;
-        expected_seq += 1;
-        if receipt.seq != expected_seq || receipt.prev_hash != expected_prev {
+        let expected_seq = self.expected_seq + 1;
+        if receipt.seq != expected_seq || receipt.prev_hash != self.expected_prev {
             return Err(KeelwayError::Tape(format!(
                 "hash chain broken at seq {}",
                 receipt.seq
@@ -550,13 +557,74 @@ where
                 receipt.seq
             )));
         }
-        expected_prev = receipt.entry_hash.clone();
-        visitor(receipt)?;
+        if let Some(vk) = &self.verifying_key {
+            let sig_hex = receipt
+                .provenance
+                .as_ref()
+                .and_then(|p| p.get("signature_hex"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    KeelwayError::Tape(format!(
+                        "missing Ed25519 provenance signature at seq {}",
+                        receipt.seq
+                    ))
+                })?;
+            TapeSigner::verify_with_key(vk, receipt.entry_hash.as_bytes(), sig_hex)?;
+        }
+        self.expected_seq = expected_seq;
+        self.expected_prev = receipt.entry_hash.clone();
+        Ok(Some(receipt))
+    }
+}
+
+pub fn verify_tape(path: &Path) -> Result<TapeVerification, KeelwayError> {
+    verify_tape_with_key(path, None)
+}
+
+/// Verifies `keelway-tape.jsonl` SHA-256 chain and, when `verifying_key_hex` is provided,
+/// verifies the Ed25519 signature on every receipt.
+pub fn verify_tape_with_key(
+    path: &Path,
+    verifying_key_hex: Option<&str>,
+) -> Result<TapeVerification, KeelwayError> {
+    let vk = verifying_key_hex
+        .map(TapeSigner::verifying_key_from_hex)
+        .transpose()?;
+    stream_receipts_with(path, ChainVerifier::from_genesis(vk), |_| Ok(()))
+}
+
+/// Streams receipts from `path` in O(1) memory, invoking `visitor` for each verified receipt.
+pub fn stream_receipts<F>(path: &Path, visitor: F) -> Result<TapeVerification, KeelwayError>
+where
+    F: FnMut(Receipt) -> Result<(), KeelwayError>,
+{
+    stream_receipts_with(path, ChainVerifier::from_genesis(None), visitor)
+}
+
+pub(crate) fn stream_receipts_with<F>(
+    path: &Path,
+    mut verifier: ChainVerifier,
+    mut visitor: F,
+) -> Result<TapeVerification, KeelwayError>
+where
+    F: FnMut(Receipt) -> Result<(), KeelwayError>,
+{
+    let file = File::open(path).map_err(|e| {
+        KeelwayError::Tape(format!("failed to open tape '{}': {e}", path.display()))
+    })?;
+    let reader = BufReader::new(file);
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if let Some(receipt) = verifier.feed(&line)? {
+            visitor(receipt)?;
+        }
     }
 
+    let (count, head_hash) = verifier.cursor();
     Ok(TapeVerification {
-        count: expected_seq,
-        head_hash: expected_prev,
+        count,
+        head_hash: head_hash.to_owned(),
         valid: true,
     })
 }
@@ -813,6 +881,114 @@ mod tests {
 
         let wrong_vk = "ff".repeat(32);
         assert!(verify_tape_with_key(&tape_path, Some(&wrong_vk)).is_err());
+        Ok(())
+    }
+
+    async fn write_signed_tape(
+        n: usize,
+    ) -> Result<(tempfile::TempDir, std::path::PathBuf, String), KeelwayError> {
+        let dir = tempdir()?;
+        let tape_path = dir.path().join("keelway-tape.jsonl");
+        let seed_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let signer = TapeSigner::from_seed_str(seed_hex)?;
+        let vk_hex = signer.verifying_key_hex();
+        let writer = TapeWriter::open_with_signer(tape_path.clone(), Some(signer))?;
+        for i in 0..n {
+            writer.append(dummy_unsealed(i)).await?;
+        }
+        drop(writer);
+        Ok((dir, tape_path, vk_hex))
+    }
+
+    fn tape_lines(path: &std::path::Path) -> Result<Vec<String>, KeelwayError> {
+        Ok(std::fs::read_to_string(path)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn chain_verifier_feeds_skips_blanks_and_exposes_cursor() -> Result<(), KeelwayError> {
+        let (_dir, tape_path, _) = write_signed_tape(3).await?;
+        let lines = tape_lines(&tape_path)?;
+
+        let mut v = ChainVerifier::from_genesis(None);
+        assert_eq!(v.cursor(), (0, GENESIS_HASH));
+        assert!(v.feed("\n   \n").is_ok_and(|r| r.is_none()));
+        for (i, line) in lines.iter().enumerate() {
+            let r = v
+                .feed(line)?
+                .ok_or_else(|| KeelwayError::Tape("expected receipt".to_owned()))?;
+            assert_eq!(r.seq, (i + 1) as u64);
+        }
+        let (seq, prev) = v.cursor();
+        assert_eq!(seq, 3);
+        assert_ne!(prev, GENESIS_HASH);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chain_verifier_cursor_unchanged_on_failure() -> Result<(), KeelwayError> {
+        let (_dir, tape_path, _) = write_signed_tape(2).await?;
+        let lines = tape_lines(&tape_path)?;
+
+        let mut v = ChainVerifier::from_genesis(None);
+        v.feed(&lines[0])?;
+        let (seq, prev) = v.cursor();
+        let prev = prev.to_owned();
+        assert_eq!(seq, 1);
+
+        // Feeding line 2 again (wrong seq/prev) must fail without moving the cursor.
+        let broken = v.feed(&lines[0]);
+        assert!(broken.is_err());
+        assert_eq!(v.cursor(), (seq, prev.as_str()));
+
+        // Tampered entry_hash also fails without moving the cursor.
+        let tampered = lines[1].replace("tool_1", "tool_999");
+        assert!(v.feed(&tampered).is_err());
+        assert_eq!(v.cursor(), (seq, prev.as_str()));
+
+        // The intact line still verifies afterward.
+        assert!(v.feed(&lines[1])?.is_some());
+        assert_eq!(v.cursor().0, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chain_verifier_resume_continues_from_cursor() -> Result<(), KeelwayError> {
+        let (_dir, tape_path, _) = write_signed_tape(3).await?;
+        let lines = tape_lines(&tape_path)?;
+
+        let mut v = ChainVerifier::from_genesis(None);
+        v.feed(&lines[0])?;
+        let (seq, prev) = v.cursor();
+
+        let mut resumed = ChainVerifier::resume(seq, prev.to_owned(), None, 1);
+        resumed.feed(&lines[1])?;
+        resumed.feed(&lines[2])?;
+
+        let mut whole = ChainVerifier::from_genesis(None);
+        for line in &lines {
+            whole.feed(line)?;
+        }
+        assert_eq!(resumed.cursor(), whole.cursor());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chain_verifier_verifies_signatures_when_keyed() -> Result<(), KeelwayError> {
+        let (_dir, tape_path, vk_hex) = write_signed_tape(2).await?;
+        let lines = tape_lines(&tape_path)?;
+
+        let vk = TapeSigner::verifying_key_from_hex(&vk_hex)?;
+        let mut v = ChainVerifier::from_genesis(Some(vk));
+        for line in &lines {
+            assert!(v.feed(line)?.is_some());
+        }
+
+        let wrong_vk = TapeSigner::verifying_key_from_hex(&"ff".repeat(32))?;
+        let mut bad = ChainVerifier::from_genesis(Some(wrong_vk));
+        assert!(bad.feed(&lines[0]).is_err());
         Ok(())
     }
 }
