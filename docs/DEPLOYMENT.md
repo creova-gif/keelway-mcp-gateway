@@ -65,6 +65,7 @@ Reference Prometheus alerting rules are provided in [deploy/alerts.yml](file:///
 - **`KeelwayUpstreamErrorsHigh`**: Fires when `rate(keelway_upstream_errors_total[5m]) > 0.1` for `2m` (`severity: warning`).
 - **`KeelwayP10QueueBacklog`**: Fires when `keelway_p10_pending > 10` for `5m` (`severity: warning`).
 - **`KeelwayPolicyDenySpike`**: Fires when `rate(keelway_calls_total{outcome="denied_policy"}[5m]) > 1` for `2m` (`severity: warning`).
+- **`KeelwayAuthDenySpike`**: Fires when `rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1` for `10m` (`severity: warning`). The threshold is uncalibrated — tune it to your traffic baseline; expired-token clients can dominate `denied_auth` volume.
 
 To enable these rules in Prometheus, mount `deploy/alerts.yml` into your Prometheus container and reference it under `rule_files` in `prometheus.yml`:
 

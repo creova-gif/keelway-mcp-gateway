@@ -97,6 +97,15 @@ impl TapeWriter {
         Ok(Self { tx })
     }
 
+    /// A writer whose channel is permanently closed: every `append` returns
+    /// `Err(Tape("tape writer channel closed"))` without touching disk.
+    #[cfg(test)]
+    pub(crate) fn dead_for_test() -> Self {
+        let (tx, rx) = mpsc::channel::<WriteCommand>(1);
+        drop(rx);
+        Self { tx }
+    }
+
     /// Durably appends a receipt (waiting for `sync_data()` ack before returning).
     pub async fn append(&self, unsealed: UnsealedReceipt) -> Result<Receipt, KeelwayError> {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -110,6 +119,58 @@ impl TapeWriter {
         ack_rx
             .await
             .map_err(|_| KeelwayError::Tape("tape writer dropped ack channel".to_owned()))?
+    }
+
+    /// Non-blocking append for best-effort receipts: `Ok(false)` when the
+    /// writer channel is full — the caller drops the receipt instead of
+    /// backpressuring on a flooded or stalled writer — `Err` on closed
+    /// channel, `Ok(true)` once queued for a durable write.
+    pub fn try_append(&self, unsealed: UnsealedReceipt) -> Result<bool, KeelwayError> {
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        match self.tx.try_send(WriteCommand {
+            unsealed,
+            ack: ack_tx,
+        }) {
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(KeelwayError::Tape("tape writer channel closed".to_owned()))
+            }
+            Ok(()) => Ok(true),
+        }
+    }
+
+    /// A writer whose channel is permanently full (receiver never drained):
+    /// every `try_append` returns `Ok(false)`.
+    #[cfg(test)]
+    pub(crate) fn full_for_test() -> Self {
+        let (tx, rx) = mpsc::channel::<WriteCommand>(1);
+        std::mem::forget(rx);
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        let _ = tx.try_send(WriteCommand {
+            unsealed: UnsealedReceipt {
+                timestamp: chrono::Utc::now(),
+                org_id: "test".to_owned(),
+                agent_id: "test".to_owned(),
+                server: "test".to_owned(),
+                tool: "test".to_owned(),
+                redacted_args: serde_json::Value::Null,
+                redacted_fields: vec![],
+                decision: Decision::Deny,
+                explanation: crate::core::Explanation {
+                    decision: Decision::Deny,
+                    rule_ids: vec![],
+                    validator_outcomes: vec![],
+                    reason: "test".to_owned(),
+                    policy_digest: String::new(),
+                },
+                policy_digest: String::new(),
+                state: crate::ReceiptState::Blocked,
+                outcome: None,
+                provenance: None,
+            },
+            ack: ack_tx,
+        });
+        Self { tx }
     }
 }
 
@@ -330,7 +391,7 @@ pub fn replay_tape(
                     .explanation
                     .rule_ids
                     .iter()
-                    .any(|r| r == "p10_gate" || r == "budget"))
+                    .any(|r| r == "p10_gate" || r == "budget" || r == "http_auth_deny"))
         {
             entries.push(ReplayEntry {
                 seq: receipt.seq,

@@ -73,16 +73,16 @@ receipts}`.
   pre-tail; `public_key_provided` replaces `signatures_verified` (it reports
   key presence — a bad signature aborts before output, so the old field could
   only ever be true).
-- **Two-pass implementation** (resolves streaming ⊥ error contract):
-  - Pass 1: `inspect_tape` verification only → verified_count / matched_count /
-    head_hash. Never emit during verification: a mid-tape chain break must not
-    leave a partial array on stdout.
-  - Pass 2: re-run `stream_receipts` capped at `verified_count` receipts and
-    emit into the JSON array — O(1) memory, 2x tape I/O. The re-run hash chain
-    catches ALL in-prefix divergence (appends, shrinks, same-length in-place
-    mutation); a short file surfaces as a count mismatch; emit aborts to the
-    error contract on any divergence. Appends after pass 1 are `--follow`'s
-    job — snapshot semantics by design.
+- **Single-pass buffered emit** (ED4 — supersedes the earlier two-pass design):
+  - One `inspect_tape` pass verifies the chain AND buffers matching receipts
+    into `json_receipts` (or a bounded `VecDeque` under `--tail`), then the
+    whole payload is serialized to stdout only after verification returns
+    `Ok` — nothing on stdout on chain break, error contract preserved.
+  - Trade-off accepted at ED4: memory is O(matched receipts) rather than
+    O(1). `--tail N` bounds the buffer at N; unfiltered `--json` on a very
+    large tape can be heavy — operators should filter or use `--tail`.
+    Appends during the pass are excluded by snapshot semantics (`--follow`'s
+    job by design).
 - Error contract: verification failure → KeelwayError on stderr, nonzero exit,
   **nothing on stdout**. Emit-phase transport failure (non-EPIPE write error)
   → stderr + nonzero, partial output possible — a distinct, documented class.
