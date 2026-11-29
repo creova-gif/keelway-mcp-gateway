@@ -3,6 +3,9 @@
 Promoted from a `/plan-ceo-review` plan (SCOPE EXPANSION mode) on 2026-11-28.
 Branch: `fix/http-auth-metrics-and-trace-json` · Base: `main`
 Status: APPROVED (all decisions D1–D13 resolved; eng review pending)
+Delivery split (approved ED6): PR1 ships everything except §4 —
+`--follow`, its NDJSON surface, the state machine, and the
+resumable-verifier refactor are deferred to the follow-up PR2.
 
 ## Problem Statement
 
@@ -54,14 +57,18 @@ was human-only output — not scriptable.
 - Best-effort `tape.try_append(UnsealedReceipt{...decision: Deny, reason:
   "unauthenticated", org_id: "unknown", agent_id: "unauthenticated",
   provenance: {trace_id}})` at the /events, /p10/pending, /p10/resolve 401
-  sites — the same block /mcp already runs (http.rs:312-337); `tool` = route
-  label ("events", "p10-pending", "p10-resolve").
+  sites — the same block /mcp already runs; `tool` = route label
+  ("/events", "/p10/pending", "/p10/resolve").
 - Drop semantics (post-review): deny receipts ride a dedicated bounded deny
   channel (256 slots) drained best-effort — capped per fsync batch after
   durable receipts — so a credential spray can neither backpressure request
   handling nor occupy durable-channel slots. A full or dead channel drops
   the receipt and increments `keelway_deny_receipts_dropped_total`
-  (`KeelwayDenyReceiptsDropped` alert); warn logging is sampled.
+  (`KeelwayDenyReceiptsDropped` alert); warn logging is sampled. Receipts
+  lost after a successful enqueue (seal/write/fsync failure on the writer
+  thread) are counted on the writer-side `deny_lost` tally folded into the
+  same metric — fire-and-forget carries no ack, so the counter is the only
+  channel a post-queue loss can reach.
 - Best-effort but NOT silent: counted drops + sampled `warn!` with trace_id;
   the deny is still returned regardless.
 - Required comment at all sites: "counter + receipt written directly because no
@@ -103,7 +110,7 @@ receipts}`.
   never counted — the metric measures auth decisions, not raw auth-rejection
   traffic.
 
-### 4. `trace inspect --follow` (P5 + D9 + D13)
+### 4. `trace inspect --follow` (P5 + D9 + D13) — DEFERRED to PR2
 
 - **Engine change**: refactor tape.rs to expose resumable verifier state
   (`expected_seq` / `expected_prev` + signer) so --follow verifies each

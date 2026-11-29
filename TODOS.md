@@ -17,7 +17,7 @@
   Starting point: `TraceAction::Inspect` variant fields + `run()` call site.
 
 - **Calibrate `KeelwayAuthDenySpike` threshold** (eng-review TODO 2): revisit
-  `rate(keelway_calls_total{outcome="denied_auth"}[10m]) > 1` once real traffic
+  `rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1` once real traffic
   baseline exists. Currently copied, not calibrated — annotation in
   deploy/alerts.yml warns it's spike-only intent. Blocked by: PR1 shipped +
   production data.
@@ -33,3 +33,16 @@
   rather than surfacing a broken-pipe error. Classification point:
   inspect_tape_to_writer's writeln!/to_writer_pretty error path. Pairs with
   PR2's follow-loop write path.
+
+- **Namespace replay lifecycle markers** (review pass 3): `replay_tape`'s
+  preserved-marker set (`payload_limit`, `budget`, `p10_gate`,
+  `http_auth_deny`) collides with a Cedar policy `@id` of the same name —
+  such a policy deny would be misclassified "lifecycle; preserved" and hide
+  real drift. Fix: stamp producers as `__keelway/<name>` and match both
+  legacy + namespaced names for back-compat with existing tapes.
+
+- **Deny-channel drain quota under durable saturation** (review pass 3):
+  durable receipts fill each fsync batch (128) before the deny drain runs,
+  so under a sustained legit flood deny receipts get only leftover slots
+  (cap 32). Intended priority, but if deny-audit liveness matters during
+  durable floods, add a guaranteed minimum deny quota per batch.

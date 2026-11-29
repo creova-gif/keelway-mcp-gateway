@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **HTTP Authentication Denial Metrics**: Incremented `keelway_calls_total{outcome="denied_auth"}` on all HTTP `401 Unauthorized` responses and `keelway_calls_total{outcome="denied_policy"}` on all HTTP `403 Forbidden` responses across `/mcp`, `/events`, `/p10/pending`, and `/p10/resolve` — including the cross-tenant/self-approval `403` path in `p10.resolve`.
-- **Deny Receipt Parity**: Every HTTP denial (`401` and `403`) now appends a `BLOCKED`/`DENY` audit receipt (best-effort, fail-closed); previously only the unauthenticated `/mcp` path recorded one.
+- **Deny Receipt Parity**: Every HTTP denial (`401` and `403`) now appends a `BLOCKED`/`DENY` audit receipt (best-effort receipt; the deny response stays fail-closed); previously only the unauthenticated `/mcp` path recorded one.
 
 ## [0.3.0] - 2026-11-26
 

@@ -120,7 +120,7 @@ async fn metrics_handler(State(runtime): State<Arc<GatewayRuntime>>) -> Response
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        runtime.metrics.render_prometheus(),
+        runtime.metrics.render_prometheus(runtime.tape.deny_lost()),
     )
         .into_response()
 }
@@ -299,7 +299,7 @@ async fn deny_response(
                     Err(ref err) => {
                         tracing::warn!(error = %err, reason, tool, trace_id = ?receipt_trace_id, dropped_total = total, "failed to append HTTP deny receipt");
                     }
-                    Ok(true) => unreachable!(),
+                    Ok(true) => {}
                 }
             }
         }

@@ -116,6 +116,9 @@ impl GatewayMetrics {
     /// Increments `deny_receipts_dropped` (HTTP auth-deny receipts that
     /// never reached the tape — deny channel full or writer dead). Returns
     /// the new total so callers can log-sampling decisions on it.
+    /// Post-queue losses (a queued deny receipt that fails seal/write/fsync)
+    /// are counted on the writer side and folded in at render time via
+    /// `render_prometheus`'s `writer_lost_deny` parameter.
     pub fn inc_deny_receipts_dropped(&self) -> u64 {
         self.deny_receipts_dropped.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -166,12 +169,13 @@ impl GatewayMetrics {
     }
 
     /// Renders all metrics in Prometheus text exposition format.
-    pub fn render_prometheus(&self) -> String {
+    pub fn render_prometheus(&self, writer_lost_deny: u64) -> String {
         let allowed = self.calls_allowed.load(Ordering::Relaxed);
         let denied_policy = self.calls_denied_policy.load(Ordering::Relaxed);
         let denied_auth = self.calls_denied_auth.load(Ordering::Relaxed);
         let denied_budget = self.calls_denied_budget.load(Ordering::Relaxed);
-        let deny_receipts_dropped = self.deny_receipts_dropped.load(Ordering::Relaxed);
+        let deny_receipts_dropped =
+            self.deny_receipts_dropped.load(Ordering::Relaxed) + writer_lost_deny;
         let p10_approved = self.calls_p10_approved.load(Ordering::Relaxed);
         let p10_denied = self.calls_p10_denied.load(Ordering::Relaxed);
         let timeouts = self.upstream_timeouts.load(Ordering::Relaxed);
@@ -211,7 +215,7 @@ impl GatewayMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP keelway_deny_receipts_dropped_total HTTP auth-deny receipts dropped because the tape writer channel was full."
+            "# HELP keelway_deny_receipts_dropped_total HTTP auth-deny receipts dropped before reaching the tape (channel full, writer closed, or post-queue write failure)."
         );
         let _ = writeln!(out, "# TYPE keelway_deny_receipts_dropped_total counter");
         let _ = writeln!(
@@ -391,7 +395,7 @@ mod tests {
         metrics.set_circuits_open(1);
         metrics.set_active_inflight(3);
 
-        let rendered = metrics.render_prometheus();
+        let rendered = metrics.render_prometheus(0);
 
         let expected_prefix = "\
 # HELP keelway_calls_total Total number of requests processed by outcome.
@@ -402,7 +406,7 @@ keelway_calls_total{outcome=\"denied_auth\"} 1
 keelway_calls_total{outcome=\"denied_budget\"} 1
 keelway_calls_total{outcome=\"p10_approved\"} 1
 keelway_calls_total{outcome=\"p10_denied\"} 1
-# HELP keelway_deny_receipts_dropped_total HTTP auth-deny receipts dropped because the tape writer channel was full.
+# HELP keelway_deny_receipts_dropped_total HTTP auth-deny receipts dropped before reaching the tape (channel full, writer closed, or post-queue write failure).
 # TYPE keelway_deny_receipts_dropped_total counter
 keelway_deny_receipts_dropped_total 0
 # HELP keelway_upstream_errors_total Total number of upstream MCP server errors by kind.

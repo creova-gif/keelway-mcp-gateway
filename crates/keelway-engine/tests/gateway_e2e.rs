@@ -1200,7 +1200,7 @@ permit(
     assert!(metrics_text.contains("keelway_calls_total{outcome=\"p10_approved\"} 1"));
     // All three 403 sites counted: /p10/pending role guard, /p10/resolve role
     // guard, and the KeelwayError::Auth match arm (cross-tenant resolve)
-    assert!(metrics_text.contains("keelway_calls_total{outcome=\"denied_policy\"} 3"));
+    assert!(metrics_text.contains("keelway_calls_total{outcome=\"denied_policy\"} 3\n"));
     assert!(metrics_text.contains("keelway_circuits_open 0"));
     assert!(metrics_text.contains("keelway_active_upstream_inflight"));
     assert!(metrics_text.contains("keelway_gateway_uptime_seconds"));
