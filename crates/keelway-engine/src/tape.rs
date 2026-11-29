@@ -486,7 +486,6 @@ fn seal_receipt(
     Ok(receipt)
 }
 
-/// Verifies `keelway-tape.jsonl` in O(1) memory using streaming `BufReader`.
 /// Resumable SHA-256 hash-chain verifier for tape lines, with optional Ed25519
 /// signature verification when a `VerifyingKey` is provided.
 ///
@@ -512,16 +511,19 @@ impl ChainVerifier {
     }
 
     /// Resumes verification from a previously recorded `cursor()`.
+    /// `lines_read` seeds the line counter so error messages report file line
+    /// numbers rather than post-resume offsets.
     pub fn resume(
         expected_seq: u64,
         expected_prev: String,
         verifying_key: Option<ed25519_dalek::VerifyingKey>,
+        lines_read: u64,
     ) -> Self {
         Self {
             expected_seq,
             expected_prev,
             verifying_key,
-            lines_read: 0,
+            lines_read,
         }
     }
 
@@ -961,7 +963,7 @@ mod tests {
         v.feed(&lines[0])?;
         let (seq, prev) = v.cursor();
 
-        let mut resumed = ChainVerifier::resume(seq, prev.to_owned(), None);
+        let mut resumed = ChainVerifier::resume(seq, prev.to_owned(), None, 1);
         resumed.feed(&lines[1])?;
         resumed.feed(&lines[2])?;
 

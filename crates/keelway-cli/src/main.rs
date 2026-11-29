@@ -565,27 +565,6 @@ impl<'a> InspectArgs<'a> {
     }
 }
 
-fn verify_receipt_signature(
-    public_key: Option<&str>,
-    r: &keelway_engine::Receipt,
-) -> Result<(), keelway_engine::core::KeelwayError> {
-    let Some(vk) = public_key else {
-        return Ok(());
-    };
-    let sig_hex = r
-        .provenance
-        .as_ref()
-        .and_then(|p| p.get("signature_hex"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            keelway_engine::core::KeelwayError::Tape(format!(
-                "missing Ed25519 provenance signature at seq {}",
-                r.seq
-            ))
-        })?;
-    keelway_engine::provenance::TapeSigner::verify_hex(vk, r.entry_hash.as_bytes(), sig_hex)
-}
-
 /// Emits the `--json` payload via a second verify pass: pass 1 (in
 /// `inspect_tape_to_writer`) verified the chain and counted matches; this pass
 /// re-verifies and collects matched receipts, then serializes the whole
@@ -608,8 +587,7 @@ fn emit_json_payload(
     );
     let mut tail_buf = args.tail.map(|n| VecDeque::with_capacity(n.min(1024)));
     let mut first = true;
-    let emit = GatewayEngine::inspect_tape(args.tape, |r| {
-        verify_receipt_signature(args.public_key, &r)?;
+    let emit = GatewayEngine::inspect_tape_with_key(args.tape, args.public_key, |r| {
         if !receipt_matches(&r, args.trace_id, args.decision, args.outcome) {
             return Ok(());
         }
@@ -675,8 +653,7 @@ fn inspect_tape_to_writer(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut tail_buf = args.tail.map(|n| VecDeque::with_capacity(n.min(1024)));
     let mut matched_count = 0u64;
-    let verification = GatewayEngine::inspect_tape(args.tape, |r| {
-        verify_receipt_signature(args.public_key, &r)?;
+    let verification = GatewayEngine::inspect_tape_with_key(args.tape, args.public_key, |r| {
         if !receipt_matches(&r, args.trace_id, args.decision, args.outcome) {
             return Ok(());
         }
@@ -741,7 +718,12 @@ fn inspect_tape_to_writer(
 /// appended receipts, emitting each verified receipt as it lands. A torn
 /// trailing line is held until it completes; file shrink/truncation/rotation
 /// is a chain-break error; SIGINT emits a summary and exits 0 (SIGTERM keeps
-/// default termination — standard tail behavior).
+/// default termination — standard tail behavior). Inode-based rotation
+/// detection is unix-only; on other platforms truncation/removal still errors
+/// but an in-place replaced file is tailed on the stale handle.
+const FOLLOW_READ_CHUNK: u64 = 8 * 1024 * 1024;
+const FOLLOW_MAX_PENDING: usize = 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_tape_follow(
     tape: &Path,
@@ -828,12 +810,16 @@ fn inspect_tape_follow(
 
         file.seek(SeekFrom::Start(offset))?;
         let mut chunk = Vec::new();
-        offset += file.read_to_end(&mut chunk)? as u64;
+        offset += (&mut file)
+            .take(FOLLOW_READ_CHUNK)
+            .read_to_end(&mut chunk)? as u64;
         pending.extend_from_slice(&chunk);
 
-        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+        let mut consumed = 0usize;
+        while let Some(rel) = pending[consumed..].iter().position(|&b| b == b'\n') {
+            let end = consumed + rel + 1;
+            let line = String::from_utf8_lossy(&pending[consumed..end - 1]);
+            consumed = end;
             match verifier.feed(&line) {
                 Ok(Some(r)) => {
                     if !receipt_matches(&r, trace_id, decision, outcome) {
@@ -855,6 +841,16 @@ fn inspect_tape_follow(
                 Ok(None) => {}
                 Err(e) => return Err(follow_error(out, json_output, &e.to_string())),
             }
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        if pending.len() > FOLLOW_MAX_PENDING {
+            return Err(follow_error(
+                out,
+                json_output,
+                "tape line exceeded 1 MiB without a newline terminator",
+            ));
         }
 
         if first_poll {

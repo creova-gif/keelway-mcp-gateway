@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keelway_engine::{
     Decision, ExecutionOutcome, Explanation, ReceiptState, TapeWriter, UnsealedReceipt,
@@ -18,6 +18,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const LINE_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD_WINDOW: Duration = Duration::from_millis(700);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn unsealed(tool: &str) -> UnsealedReceipt {
     UnsealedReceipt {
@@ -107,6 +108,21 @@ impl FollowChild {
         }
         Ok(())
     }
+
+    /// Waits for exit with a deadline so a wedged child can't hang `cargo test`.
+    fn wait_exit(&mut self) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                return Err("child did not exit before EXIT_TIMEOUT".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
 
 impl Drop for FollowChild {
@@ -151,7 +167,7 @@ async fn follow_streams_snapshot_and_appended_receipts_as_ndjson() -> TestResult
     child.send_sigint()?;
     let summary = child.next_line()?;
     assert_eq!(line_type(&summary)?, "summary");
-    let status = child.child.wait()?;
+    let status = child.wait_exit()?;
     assert!(status.success(), "expected exit 0 on SIGINT, got {status}");
     Ok(())
 }
@@ -175,7 +191,7 @@ async fn follow_holds_torn_line_then_errors_on_corruption() -> TestResult {
     f.flush()?;
     let err_line = child.next_line()?;
     assert_eq!(line_type(&err_line)?, "error");
-    let status = child.child.wait()?;
+    let status = child.wait_exit()?;
     assert!(!status.success(), "expected nonzero exit on chain break");
     Ok(())
 }
@@ -193,7 +209,7 @@ async fn follow_errors_nonzero_on_rotation() -> TestResult {
 
     let err_line = child.next_line()?;
     assert_eq!(line_type(&err_line)?, "error");
-    let status = child.child.wait()?;
+    let status = child.wait_exit()?;
     assert!(!status.success(), "expected nonzero exit on rotation");
     Ok(())
 }
@@ -210,7 +226,7 @@ async fn follow_errors_nonzero_on_truncation() -> TestResult {
 
     let err_line = child.next_line()?;
     assert_eq!(line_type(&err_line)?, "error");
-    let status = child.child.wait()?;
+    let status = child.wait_exit()?;
     assert!(!status.success(), "expected nonzero exit on truncation");
     Ok(())
 }
