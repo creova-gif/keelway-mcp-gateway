@@ -41,6 +41,13 @@
   real drift. Fix: stamp producers as `__keelway/<name>` and match both
   legacy + namespaced names for back-compat with existing tapes.
 
+- **Torn-write tape recovery runbook** (review pass 4): a partially-written
+  `write_all` (e.g., ENOSPC mid-batch) leaves a prefix on disk while
+  `seq`/`prev_hash` are correctly not committed; the next batch re-seals the
+  same seqs → duplicate-seq lines → startup `verify_tape` fails closed and
+  needs manual tape repair. Fail-closed as designed, but write the recovery
+  procedure (truncate to last verified line, or restore from backup).
+
 - **Deny-channel drain quota under durable saturation** (review pass 3):
   durable receipts fill each fsync batch (128) before the deny drain runs,
   so under a sustained legit flood deny receipts get only leftover slots

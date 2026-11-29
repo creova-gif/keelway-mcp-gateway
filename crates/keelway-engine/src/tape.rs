@@ -63,8 +63,11 @@ pub struct TapeWriter {
     tx: mpsc::Sender<WriteCommand>,
     deny_tx: mpsc::Sender<WriteCommand>,
     /// Deny receipts lost after a successful `try_append` enqueue (seal,
-    /// serialize, write or fsync failure, or writer-thread death). Counted
-    /// here because the fire-and-forget path has no ack to carry the error.
+    /// serialize, write or fsync failure, plus any receipt still queued when
+    /// the writer thread exits abnormally). Counted here because the
+    /// fire-and-forget path has no ack to carry the error. Receipts mid-batch
+    /// when the thread panics or the process exits are a bounded residual
+    /// (≤ one batch) that this counter cannot observe.
     deny_lost: Arc<AtomicU64>,
 }
 
@@ -103,25 +106,38 @@ impl TapeWriter {
         std::thread::Builder::new()
             .name("keelway-tape-writer".to_owned())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
+                let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
+                    .build();
+                match rt {
+                    Ok(rt) => {
+                        // catch_unwind so a panic mid-batch can't bypass the
+                        // exit drain below — queued fire-and-forget receipts
+                        // must still be counted on deny_lost.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rt.block_on(run_writer_loop(
+                                file,
+                                initial_seq,
+                                initial_hash,
+                                &mut rx,
+                                &mut deny_rx,
+                                signer.as_ref(),
+                                &thread_deny_lost,
+                            ));
+                        }));
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "tape writer runtime build failed");
-                        return;
                     }
-                };
-                rt.block_on(run_writer_loop(
-                    file,
-                    initial_seq,
-                    initial_hash,
-                    &mut rx,
-                    &mut deny_rx,
-                    signer.as_ref(),
-                    &thread_deny_lost,
-                ));
+                }
+                // Exit drain (normal, panic, or runtime-build failure): any
+                // deny receipt still queued was accepted by try_append but
+                // will never persist — count it so the metric is complete.
+                while let Ok(cmd) = deny_rx.try_recv() {
+                    if cmd.ack.is_none() {
+                        note_deny_lost(&thread_deny_lost);
+                    }
+                }
             })
             .map_err(|e| {
                 KeelwayError::Tape(format!(
@@ -262,10 +278,10 @@ async fn run_writer_loop(
     deny_lost: &AtomicU64,
 ) {
     loop {
-        let first = tokio::select! {
+        let (first, first_is_deny) = tokio::select! {
             biased;
-            c = rx.recv() => c,
-            c = deny_rx.recv() => c,
+            c = rx.recv() => (c, false),
+            c = deny_rx.recv() => (c, true),
         };
         let Some(first) = first else { break };
 
@@ -278,7 +294,7 @@ async fn run_writer_loop(
                 Err(_) => break,
             }
         }
-        let mut deny_taken = 0usize;
+        let mut deny_taken = usize::from(first_is_deny);
         while batch.len() < 128 && deny_taken < DENY_BATCH_CAP {
             match deny_rx.try_recv() {
                 Ok(next) => {
