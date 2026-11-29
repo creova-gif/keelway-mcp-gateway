@@ -36,3 +36,30 @@ groups:
         annotations:
           summary: "Spike in Cedar policy denials on Keelway gateway"
           description: "Policy denial rate is {{ $value | printf \"%.2f\" }}/s over the last 5m on {{ $labels.instance }}."
+
+      # Spike-only intent: rate>1/s for 10m is a starting point, not calibrated
+      # against production traffic — operators should tune per deployment.
+      # Note: expired-token requests count into denied_auth, so routine
+      # session-expiry noise inflates this signal relative to attack traffic.
+      - alert: KeelwayAuthDenySpike
+        expr: rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Spike in HTTP authentication denials on Keelway gateway"
+          description: "Auth denial rate is {{ $value | printf \"%.2f\" }}/s over the last 5m on {{ $labels.instance }} (includes expired-token traffic). Detects spikes, not low-and-slow credential spraying."
+          runbook: "Spike firing: inspect denial receipts on the tape for org/agent provenance (keelway trace inspect --json), then check the affected client's token configuration (expiry, JWKS, token_ref)."
+
+      # HTTP deny receipts are best-effort by design (bounded deny channel,
+      # fire-and-forget): any nonzero drop rate means audit evidence of
+      # auth-deny traffic is being lost — page-worthy during an active flood.
+      - alert: KeelwayDenyReceiptsDropped
+        expr: increase(keelway_deny_receipts_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Keelway is dropping HTTP deny audit receipts"
+          description: "{{ $value | printf \"%.0f\" }} deny receipts dropped in the last 5m on {{ $labels.instance }} (deny channel saturated or tape writer dead) — request-level auth-deny provenance is being lost."
+          runbook: "Check tape writer health (disk space, fsync errors in logs); if a credential spray is saturating the deny channel, the dropped counter is the signal — denied_auth counters still reflect the attack volume."

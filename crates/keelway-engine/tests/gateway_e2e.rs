@@ -27,6 +27,29 @@ impl SecretProvider for MapSecrets {
     }
 }
 
+/// Poll `verify_tape` until at least `want` receipts have persisted or 5s
+/// elapses. HTTP deny receipts go through the fire-and-forget `try_append`
+/// path, so assertions on the tape must wait for the writer thread to drain.
+/// A read that catches the file mid-batch-write (torn trailing line) is
+/// transient — retry it within the deadline rather than failing the test.
+async fn wait_for_tape_count(
+    tape_path: &std::path::Path,
+    want: u64,
+) -> Result<keelway_engine::TapeVerification, KeelwayError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match GatewayEngine::verify_tape(tape_path) {
+            Ok(verified) if verified.count >= want => return Ok(verified),
+            result => {
+                if std::time::Instant::now() >= deadline {
+                    return result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
 async fn spawn_mock_mcp_server(
     expected_secret_header: Option<String>,
     calls: Arc<AtomicUsize>,
@@ -314,7 +337,8 @@ async fn end_to_end_three_server_federation_secret_isolation_and_replay() -> Res
     // 6. Verify tape SHA-256 chain + zero secret bytes in tape file
     let raw_tape = std::fs::read_to_string(&tape_path)?;
     assert!(!raw_tape.contains(github_secret));
-    let verified = GatewayEngine::verify_tape(&tape_path)?;
+    // the unauth deny receipt arrives via fire-and-forget try_append — wait for it
+    let verified = wait_for_tape_count(&tape_path, 4).await?;
     assert!(verified.valid);
     assert_eq!(verified.count, 4); // unauth + allow + deny + secret-in-arg
 
@@ -331,15 +355,22 @@ forbid(principal, action == Action::"call_tool", resource);
     )?;
     let replayed = tighter_engine.replay_tape(&tape_path)?;
     assert_eq!(replayed.len(), 4);
-    // Receipt #2 (original ALLOW for github.read_repository) is now DENY -> changed = true
-    assert_eq!(replayed[1].original_decision, Decision::Allow);
-    assert_eq!(replayed[1].replayed_verdict, ReplayVerdict::Deny);
-    assert!(replayed[1].changed);
-    // Receipt #4 (secret in validated `repo` field) -> INDETERMINATE
-    assert!(matches!(
-        replayed[3].replayed_verdict,
-        ReplayVerdict::Indeterminate { .. }
-    ));
+    // the original ALLOW for github.read_repository is now DENY -> changed = true
+    // (locate by decision, not index: deny-channel receipts may commit before
+    // or after durable-channel receipts in tape order)
+    let allow_entry = replayed
+        .iter()
+        .find(|e| e.original_decision == Decision::Allow)
+        .ok_or_else(|| KeelwayError::Mcp("missing allow receipt".into()))?;
+    assert_eq!(allow_entry.tool, "read_repository");
+    assert_eq!(allow_entry.replayed_verdict, ReplayVerdict::Deny);
+    assert!(allow_entry.changed);
+    // the receipt carrying a secret in the validated `repo` field -> INDETERMINATE
+    assert!(
+        replayed
+            .iter()
+            .any(|e| matches!(e.replayed_verdict, ReplayVerdict::Indeterminate { .. }))
+    );
 
     Ok(())
 }
@@ -1174,14 +1205,31 @@ permit(
         .await
         .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
     assert!(metrics_text.contains("keelway_calls_total{outcome=\"p10_approved\"} 1"));
+    // All three 403 sites counted: /p10/pending role guard, /p10/resolve role
+    // guard, and the KeelwayError::Auth match arm (cross-tenant resolve)
+    assert!(metrics_text.contains("keelway_calls_total{outcome=\"denied_policy\"} 3\n"));
     assert!(metrics_text.contains("keelway_circuits_open 0"));
     assert!(metrics_text.contains("keelway_active_upstream_inflight"));
     assert!(metrics_text.contains("keelway_gateway_uptime_seconds"));
 
-    // 4. Verify tape recorded AWAITING + SEALED receipts cleanly
-    let verified = GatewayEngine::verify_tape(&tape_path)?;
-    assert!(verified.valid);
-    assert_eq!(verified.count, 2);
+    // 4. Verify tape composition: the p10 flow's AWAITING + SEALED pair plus
+    // exactly one Blocked/DENY receipt per 403 deny site — assert the
+    // per-kind counts, not just the total, so a missing or extra receipt of
+    // either class is caught. (403 deny receipts are fire-and-forget, so wait
+    // for the writer to drain before inspecting.)
+    wait_for_tape_count(&tape_path, 5).await?;
+    let mut sealed = 0usize;
+    let mut deny = 0usize;
+    GatewayEngine::inspect_tape(&tape_path, |r| {
+        if r.decision == Decision::Deny && r.state == ReceiptState::Blocked {
+            deny += 1;
+        } else {
+            sealed += 1;
+        }
+        Ok(())
+    })?;
+    assert_eq!(sealed, 2);
+    assert_eq!(deny, 3);
     Ok(())
 }
 
@@ -2537,6 +2585,22 @@ permit(
     assert_eq!(resolve_forbidden.status(), reqwest::StatusCode::FORBIDDEN);
     assert_sec_headers(resolve_forbidden.headers(), "/p10/resolve (403)");
 
+    // Both role-check 403s counted as denied_policy (sites: /p10/pending +
+    // /p10/resolve role guard; the cross-tenant/self-approval match arm is
+    // covered in p10_human_gate_and_observability_endpoints_work_end_to_end)
+    let metrics_text = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert!(
+        metrics_text.contains("keelway_calls_total{outcome=\"denied_policy\"} 2\n"),
+        "expected denied_policy 2 in metrics, got:\n{metrics_text}"
+    );
+
     Ok(())
 }
 
@@ -2684,6 +2748,186 @@ permit(
     let verified = GatewayEngine::verify_tape(&tape_path)?;
     assert!(verified.valid);
     assert_eq!(verified.count, 20);
+
+    Ok(())
+}
+
+// Value: protects=every 401 deny site increments denied_auth and appends a
+// Blocked/DENY receipt; /mcp receipt tool = request "method" else "unknown";
+// fails_when=a 401 deny skips the counter increment or the receipt, or /mcp
+// writes a tool label that is neither the request method nor "unknown";
+// why_new=sixth deny POSTs /mcp with no method field, covering the
+// unwrap_or("unknown") fallback the five existing denies never reach;
+// seam=none; no_claim=green does not prove warn-on-tape-append failure stays
+// fail-closed (no fault-injection seam) or authenticated /mcp labeling.
+#[tokio::test]
+async fn http_auth_failures_increment_denied_auth_metric() -> Result<(), KeelwayError> {
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use keelway_engine::auth::JwtConfig;
+
+    let dir = tempdir()?;
+    let tape_path = dir.path().join("auth-metrics-tape.jsonl");
+    let jwt_signing = "fixture-hs256-signing-material-0123456789";
+    let jwt = Some(JwtConfig {
+        issuer: "https://idp.example.com".to_owned(),
+        audience: "keelway-gw".to_owned(),
+        hs256_secret: Some("secret://jwt_hs256".to_owned()),
+        ed25519_public_key_hex: None,
+        jwks_url: None,
+        org_claim: "org_id".to_owned(),
+        agent_claim: "agent_id".to_owned(),
+        roles_claim: "roles".to_owned(),
+    });
+    let cfg = GatewayConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        tape_path: tape_path.clone(),
+        principals: vec![PrincipalConfig {
+            org_id: "acme".to_owned(),
+            agent_id: "agent-a".to_owned(),
+            roles: vec!["p10-approver".to_owned()],
+            token_ref: Some("tok-deny".to_owned()),
+        }],
+        jwt_auth: jwt,
+        ..Default::default()
+    };
+
+    let mut secrets = HashMap::new();
+    secrets.insert("secret://jwt_hs256".to_owned(), jwt_signing.to_owned());
+    let engine = GatewayEngine::from_in_memory(cfg, "permit(principal, action, resource);")?;
+    let router = engine.build_test_http_router(tape_path.clone(), &MapSecrets(secrets))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Unauthenticated POST /mcp
+    let resp_mcp = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_mcp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Unauthenticated GET /events
+    let resp_events = client
+        .get(format!("{base}/events"))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_events.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Unauthenticated GET /p10/pending
+    let resp_p10 = client
+        .get(format!("{base}/p10/pending"))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_p10.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. Unauthenticated POST /p10/resolve (well-formed body — the Json extractor
+    // rejects malformed bodies with 4xx before the auth check runs)
+    let resp_resolve = client
+        .post(format!("{base}/p10/resolve"))
+        .json(&json!({"approval_id": "ap-1", "approved": true}))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_resolve.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Expired JWT — validation rejects it before the handler's exp check, so it
+    // lands on the "unauthenticated" 401 branch like sites 1-4 (scenario coverage
+    // for http.rs:141-150; the intra-request expiry guard is verified by inspection)
+    let now = chrono::Utc::now().timestamp() as usize;
+    let expired_token = encode(
+        &Header::default(),
+        &json!({
+            "iss": "https://idp.example.com",
+            "aud": "keelway-gw",
+            "exp": now - 60,
+            "org_id": "acme",
+            "agent_id": "jwt-agent",
+            "roles": ["p10-approver"]
+        }),
+        &EncodingKey::from_secret(jwt_signing.as_bytes()),
+    )
+    .map_err(|e| KeelwayError::Auth(e.to_string()))?;
+    let resp_expired = client
+        .get(format!("{base}/events"))
+        .header("authorization", format!("Bearer {expired_token}"))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_expired.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 6. Unauthenticated POST /mcp with no "method" field — the Json<Value>
+    // extractor accepts any object, so the deny path's tool label hits the
+    // unwrap_or("unknown") fallback on the receipt
+    let resp_no_method = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":2}))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_no_method.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Verify keelway_calls_total{outcome="denied_auth"} == 6 in /metrics
+    // (trailing \n anchors against a `…} 60` false-match)
+    let resp_metrics = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert_eq!(resp_metrics.status(), reqwest::StatusCode::OK);
+    let metrics_text = resp_metrics
+        .text()
+        .await
+        .map_err(|e| KeelwayError::Mcp(e.to_string()))?;
+    assert!(
+        metrics_text.contains("keelway_calls_total{outcome=\"denied_auth\"} 6\n"),
+        "expected keelway_calls_total{{outcome=\"denied_auth\"}} 6 in metrics, got:\n{metrics_text}"
+    );
+
+    // Deny receipt parity: every deny site appended a Blocked/DENY receipt
+    // (fire-and-forget — wait for the writer to drain first)
+    wait_for_tape_count(&tape_path, 6).await?;
+    let mut receipts = Vec::new();
+    let verified = GatewayEngine::inspect_tape(&tape_path, |r| {
+        receipts.push(r);
+        Ok(())
+    })?;
+    assert_eq!(verified.count, 6);
+    assert_eq!(receipts.len(), 6);
+    for receipt in &receipts {
+        assert_eq!(receipt.decision, Decision::Deny);
+        assert_eq!(receipt.state, ReceiptState::Blocked);
+        assert_eq!(receipt.explanation.reason, "unauthenticated");
+    }
+    let tools: Vec<&str> = receipts.iter().map(|r| r.tool.as_str()).collect();
+    assert_eq!(
+        tools,
+        [
+            "ping",
+            "/events",
+            "/p10/pending",
+            "/p10/resolve",
+            "/events",
+            "unknown"
+        ]
+    );
+    // Both /mcp denies carry x-trace-id provenance on their deny receipts
+    for receipt in [&receipts[0], &receipts[5]] {
+        assert!(
+            receipt
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p["trace_id"].is_string())
+        );
+    }
 
     Ok(())
 }

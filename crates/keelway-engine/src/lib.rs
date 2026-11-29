@@ -17,7 +17,7 @@ use crate::http::build_http_router;
 use crate::mcp::{GatewayRuntime, serve_stdio_loop};
 use crate::policy::PolicyEngine;
 use crate::secrets::DefaultSecretProvider;
-use crate::tape::{ReplayEntry, TapeVerification, TapeWriter};
+use crate::tape::{ReplayEntry, TapeWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ pub use crate::core::{
     ValidatorKind, ValidatorOutcome, sanitize_federated_name, validate_server_alias,
 };
 pub use crate::secrets::{REDACTED_PLACEHOLDER, SecretProvider, SecretScrubber, StreamingScrubber};
-pub use crate::tape::{GENESIS_HASH, ReplayVerdict};
+pub use crate::tape::{GENESIS_HASH, ReplayVerdict, TapeVerification};
 
 /// Offline policy test case (loaded from YAML for `keelway policy test` or `attack simulate`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

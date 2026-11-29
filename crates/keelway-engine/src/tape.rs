@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -42,15 +44,31 @@ pub struct ReplayEntry {
     pub reason: String,
 }
 
+/// `Some` on the durable path (caller awaits the fsync ack); `None` for
+/// fire-and-forget deny receipts — a `None` command that fails after
+/// enqueue is counted on `deny_lost` instead of reporting through an ack.
+type WriteAck = Option<oneshot::Sender<Result<Receipt, KeelwayError>>>;
+
 struct WriteCommand {
     unsealed: UnsealedReceipt,
-    ack: oneshot::Sender<Result<Receipt, KeelwayError>>,
+    ack: WriteAck,
 }
 
 /// Handle to the dedicated OS-thread group-commit SHA-256 `TapeWriter`.
+/// Two channels isolate the durable path (`tx`, awaited acks, fail-closed)
+/// from best-effort deny receipts (`deny_tx`, fire-and-forget): a flooded
+/// deny channel can never occupy durable-channel slots or stall `append`.
 #[derive(Clone)]
 pub struct TapeWriter {
     tx: mpsc::Sender<WriteCommand>,
+    deny_tx: mpsc::Sender<WriteCommand>,
+    /// Deny receipts lost after a successful `try_append` enqueue (seal,
+    /// serialize, write or fsync failure, plus any receipt still queued when
+    /// the writer thread exits abnormally). Counted here because the
+    /// fire-and-forget path has no ack to carry the error. Receipts mid-batch
+    /// when the thread panics or the process exits are a bounded residual
+    /// (≤ one batch) that this counter cannot observe.
+    deny_lost: Arc<AtomicU64>,
 }
 
 impl TapeWriter {
@@ -80,12 +98,57 @@ impl TapeWriter {
 
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(1024);
+        let (deny_tx, mut deny_rx) = mpsc::channel::<WriteCommand>(256);
+        let deny_lost = Arc::new(AtomicU64::new(0));
+        let thread_deny_lost = deny_lost.clone();
 
         let thread_path = path.clone();
         std::thread::Builder::new()
             .name("keelway-tape-writer".to_owned())
             .spawn(move || {
-                run_writer_loop(file, initial_seq, initial_hash, &mut rx, signer.as_ref());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match rt {
+                    Ok(rt) => {
+                        // catch_unwind so a panic mid-batch can't bypass the
+                        // exit drain below — queued fire-and-forget receipts
+                        // must still be counted on deny_lost.
+                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rt.block_on(run_writer_loop(
+                                file,
+                                initial_seq,
+                                initial_hash,
+                                &mut rx,
+                                &mut deny_rx,
+                                signer.as_ref(),
+                                &thread_deny_lost,
+                            ));
+                        }));
+                        if let Err(panic) = caught {
+                            let msg = panic
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                            tracing::error!(panic = %msg, "tape writer thread panicked");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "tape writer runtime build failed");
+                    }
+                }
+                // Exit drain (normal, panic, or runtime-build failure): any
+                // deny receipt still queued was accepted by try_append but
+                // will never persist — count it so the metric is complete.
+                // close() first so a try_send in flight lands Closed (counted
+                // by the caller) instead of slipping past the drain.
+                deny_rx.close();
+                while let Ok(cmd) = deny_rx.try_recv() {
+                    if cmd.ack.is_none() {
+                        note_deny_lost(&thread_deny_lost);
+                    }
+                }
             })
             .map_err(|e| {
                 KeelwayError::Tape(format!(
@@ -94,7 +157,34 @@ impl TapeWriter {
                 ))
             })?;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            deny_tx,
+            deny_lost,
+        })
+    }
+
+    /// Deny receipts lost after enqueue (post-queue write/seal/fsync failure).
+    /// Read by the metrics endpoint so `keelway_deny_receipts_dropped_total`
+    /// covers enqueue-time and post-queue loss alike.
+    pub fn deny_lost(&self) -> u64 {
+        self.deny_lost.load(Ordering::Relaxed)
+    }
+
+    /// A writer whose channels are permanently closed: every `append` and
+    /// `try_append` returns `Err(Tape("tape writer channel closed"))` without
+    /// touching disk.
+    #[cfg(test)]
+    pub(crate) fn dead_for_test() -> Self {
+        let (tx, rx) = mpsc::channel::<WriteCommand>(1);
+        drop(rx);
+        let (deny_tx, deny_rx) = mpsc::channel::<WriteCommand>(1);
+        drop(deny_rx);
+        Self {
+            tx,
+            deny_tx,
+            deny_lost: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Durably appends a receipt (waiting for `sync_data()` ack before returning).
@@ -103,7 +193,7 @@ impl TapeWriter {
         self.tx
             .send(WriteCommand {
                 unsealed,
-                ack: ack_tx,
+                ack: Some(ack_tx),
             })
             .await
             .map_err(|_| KeelwayError::Tape("tape writer channel closed".to_owned()))?;
@@ -111,51 +201,199 @@ impl TapeWriter {
             .await
             .map_err(|_| KeelwayError::Tape("tape writer dropped ack channel".to_owned()))?
     }
+
+    /// Non-blocking append for best-effort receipts on the dedicated deny
+    /// channel: `Ok(false)` when the deny channel is full — the caller drops
+    /// the receipt instead of backpressuring on a flooded or stalled writer —
+    /// `Err` on closed channel, `Ok(true)` once queued for a durable write.
+    /// Deny-channel saturation never touches the durable channel, so awaited
+    /// `append` calls are unaffected by a deny-receipt flood.
+    pub fn try_append(&self, unsealed: UnsealedReceipt) -> Result<bool, KeelwayError> {
+        match self.deny_tx.try_send(WriteCommand {
+            unsealed,
+            ack: None,
+        }) {
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(KeelwayError::Tape("tape writer channel closed".to_owned()))
+            }
+            Ok(()) => Ok(true),
+        }
+    }
+
+    /// A writer whose deny channel is permanently full (receiver never
+    /// drained): every `try_append` returns `Ok(false)`.
+    #[cfg(test)]
+    pub(crate) fn full_for_test() -> Self {
+        let (tx, _rx) = mpsc::channel::<WriteCommand>(1);
+        let (deny_tx, deny_rx) = mpsc::channel::<WriteCommand>(1);
+        std::mem::forget(deny_rx);
+        let _ = deny_tx.try_send(WriteCommand {
+            unsealed: UnsealedReceipt {
+                timestamp: chrono::Utc::now(),
+                org_id: "test".to_owned(),
+                agent_id: "test".to_owned(),
+                server: "test".to_owned(),
+                tool: "test".to_owned(),
+                redacted_args: serde_json::Value::Null,
+                redacted_fields: vec![],
+                decision: Decision::Deny,
+                explanation: crate::core::Explanation {
+                    decision: Decision::Deny,
+                    rule_ids: vec![],
+                    validator_outcomes: vec![],
+                    reason: "test".to_owned(),
+                    policy_digest: String::new(),
+                },
+                policy_digest: String::new(),
+                state: crate::ReceiptState::Blocked,
+                outcome: None,
+                provenance: None,
+            },
+            ack: None,
+        });
+        Self {
+            tx,
+            deny_tx,
+            deny_lost: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
-fn run_writer_loop(
+/// Max best-effort deny receipts per fsync batch — durable receipts always
+/// drain first, so a sustained deny flood is throttled to its own channel
+/// while awaited `append` calls keep ≥96 slots of every batch.
+const DENY_BATCH_CAP: usize = 32;
+
+/// Counts a post-queue deny-receipt loss on `deny_lost` and logs a sampled
+/// warn (1st, then every 64th) so a sustained failure can't amplify into
+/// unbounded log volume. Fire-and-forget commands carry no ack — this
+/// counter is the only channel their failure can reach.
+fn note_deny_lost(deny_lost: &AtomicU64) {
+    let total = deny_lost.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || total % 64 == 0 {
+        tracing::warn!(
+            dropped_total = total,
+            "deny receipt lost after enqueue (tape write/seal failure)"
+        );
+    }
+}
+
+async fn run_writer_loop(
     mut file: File,
     mut seq: u64,
     mut prev_hash: String,
     rx: &mut mpsc::Receiver<WriteCommand>,
+    deny_rx: &mut mpsc::Receiver<WriteCommand>,
     signer: Option<&TapeSigner>,
+    deny_lost: &AtomicU64,
 ) {
-    while let Some(first) = rx.blocking_recv() {
-        // Group-commit batching: drain all immediately queued receipts in one fsync
+    loop {
+        let (first, first_is_deny) = tokio::select! {
+            biased;
+            c = rx.recv() => (c, false),
+            c = deny_rx.recv() => (c, true),
+        };
+        let Some(first) = first else { break };
+
+        // Group-commit batching: drain durable first, then fill the remaining
+        // fsync batch with deny receipts (capped) in one write.
         let mut batch = vec![first];
-        while let Ok(next) = rx.try_recv() {
-            batch.push(next);
-            if batch.len() >= 128 {
-                break;
+        while batch.len() < 128 {
+            match rx.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
             }
         }
+        let mut deny_taken = usize::from(first_is_deny);
+        while batch.len() < 128 && deny_taken < DENY_BATCH_CAP {
+            match deny_rx.try_recv() {
+                Ok(next) => {
+                    batch.push(next);
+                    deny_taken += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        write_batch(
+            &mut file,
+            &mut seq,
+            &mut prev_hash,
+            batch,
+            signer,
+            deny_lost,
+        );
+    }
 
-        let mut sealed_batch: Vec<(Receipt, oneshot::Sender<Result<Receipt, KeelwayError>>)> =
-            Vec::with_capacity(batch.len());
+    // Shutdown: both senders dropped — drain any queued remainder best-effort.
+    loop {
+        let mut batch = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            batch.push(c);
+        }
+        while let Ok(c) = deny_rx.try_recv() {
+            batch.push(c);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        write_batch(
+            &mut file,
+            &mut seq,
+            &mut prev_hash,
+            batch,
+            signer,
+            deny_lost,
+        );
+    }
+}
+
+fn write_batch(
+    file: &mut File,
+    seq: &mut u64,
+    prev_hash: &mut String,
+    batch: Vec<WriteCommand>,
+    signer: Option<&TapeSigner>,
+    deny_lost: &AtomicU64,
+) {
+    {
+        let mut sealed_batch: Vec<(Receipt, WriteAck)> = Vec::with_capacity(batch.len());
         let mut serialized_buf = String::new();
         let mut batch_err: Option<String> = None;
 
+        // Seal into candidate state — commit seq/prev_hash only after the
+        // fsync lands, so a transient write failure doesn't poison the chain
+        // by linking later receipts onto entries that never persisted.
+        let mut cand_seq = *seq;
+        let mut cand_hash = prev_hash.clone();
         for cmd in batch {
-            let next_seq = seq + 1;
-            let receipt_res = seal_receipt(next_seq, &prev_hash, cmd.unsealed, signer);
+            let next_seq = cand_seq + 1;
+            let receipt_res = seal_receipt(next_seq, &cand_hash, cmd.unsealed, signer);
             match receipt_res {
                 Ok(receipt) => match serde_json::to_string(&receipt) {
                     Ok(line) => {
-                        seq = next_seq;
-                        prev_hash = receipt.entry_hash.clone();
+                        cand_seq = next_seq;
+                        cand_hash = receipt.entry_hash.clone();
                         serialized_buf.push_str(&line);
                         serialized_buf.push('\n');
                         sealed_batch.push((receipt, cmd.ack));
                     }
                     Err(e) => {
-                        let _ = cmd
-                            .ack
-                            .send(Err(KeelwayError::Tape(format!("serialize receipt: {e}"))));
+                        let err = KeelwayError::Tape(format!("serialize receipt: {e}"));
+                        match cmd.ack {
+                            Some(ack) => {
+                                let _ = ack.send(Err(err));
+                            }
+                            None => note_deny_lost(deny_lost),
+                        }
                     }
                 },
-                Err(e) => {
-                    let _ = cmd.ack.send(Err(e));
-                }
+                Err(e) => match cmd.ack {
+                    Some(ack) => {
+                        let _ = ack.send(Err(e));
+                    }
+                    None => note_deny_lost(deny_lost),
+                },
             }
         }
 
@@ -166,14 +404,22 @@ fn run_writer_loop(
                 .and_then(|()| file.sync_data())
             {
                 batch_err = Some(format!("tape write/sync_data failed: {e}"));
+            } else {
+                *seq = cand_seq;
+                *prev_hash = cand_hash;
             }
         }
 
         for (receipt, ack) in sealed_batch {
-            if let Some(ref err_msg) = batch_err {
-                let _ = ack.send(Err(KeelwayError::Tape(err_msg.clone())));
-            } else {
-                let _ = ack.send(Ok(receipt));
+            match (ack, batch_err.as_ref()) {
+                (Some(ack), Some(err_msg)) => {
+                    let _ = ack.send(Err(KeelwayError::Tape(err_msg.clone())));
+                }
+                (Some(ack), None) => {
+                    let _ = ack.send(Ok(receipt));
+                }
+                (None, Some(_)) => note_deny_lost(deny_lost),
+                (None, None) => {}
             }
         }
     }
@@ -326,11 +572,12 @@ pub fn replay_tape(
     stream_receipts(path, |receipt| {
         if receipt.decision == Decision::Deny
             && (receipt.explanation.reason == "unauthenticated"
-                || receipt
-                    .explanation
-                    .rule_ids
-                    .iter()
-                    .any(|r| r == "p10_gate" || r == "budget"))
+                || receipt.explanation.rule_ids.iter().any(|r| {
+                    r == "p10_gate"
+                        || r == "budget"
+                        || r == "http_auth_deny"
+                        || r == "payload_limit"
+                }))
         {
             entries.push(ReplayEntry {
                 seq: receipt.seq,
@@ -463,6 +710,37 @@ mod tests {
             outcome: None,
             provenance: None,
         }
+    }
+
+    #[test]
+    fn post_queue_deny_loss_is_counted_on_deny_lost() -> Result<(), KeelwayError> {
+        // A file opened read-only fails write_all deterministically (EBADF).
+        let dir = tempdir()?;
+        let tape_path = dir.path().join("keelway-tape.jsonl");
+        std::fs::write(&tape_path, "")?;
+        let mut file = File::open(&tape_path)?;
+        let mut seq = 0u64;
+        let mut prev_hash = GENESIS_HASH.to_owned();
+        let deny_lost = AtomicU64::new(0);
+
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let batch = vec![
+            WriteCommand {
+                unsealed: dummy_unsealed(1),
+                ack: Some(ack_tx),
+            },
+            WriteCommand {
+                unsealed: dummy_unsealed(2),
+                ack: None,
+            },
+        ];
+        write_batch(&mut file, &mut seq, &mut prev_hash, batch, None, &deny_lost);
+
+        // The queued deny receipt died in write_batch: counted on deny_lost,
+        // while the durable caller still receives its awaited Err.
+        assert_eq!(deny_lost.load(Ordering::Relaxed), 1);
+        assert!(ack_rx.blocking_recv().is_ok_and(|r| r.is_err()));
+        Ok(())
     }
 
     #[tokio::test]
