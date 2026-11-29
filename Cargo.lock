@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "keelway-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "keelway-engine",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "keelway-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
