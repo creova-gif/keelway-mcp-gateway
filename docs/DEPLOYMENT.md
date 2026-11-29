@@ -4,7 +4,7 @@ This guide covers building and running Keelway MCP Gateway in containers, operat
 
 ## Container Build and Run
 
-The repository includes a multi-stage [Dockerfile](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/Dockerfile) and [.dockerignore](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/.dockerignore):
+The repository includes a multi-stage [Dockerfile](../Dockerfile) and [.dockerignore](../.dockerignore):
 
 - **Builder stage (`rust:1-bookworm`):** Pre-caches workspace dependencies and compiles the release `keelway` binary with `--locked`.
 - **Runtime stage (`debian:bookworm-slim`):** Installs `ca-certificates`, creates a non-root `keelway` system user, exposes port `8080`, sets `KEELWAY_BIND_ADDR=0.0.0.0:8080`, and runs `keelway gateway up --config /etc/keelway/keelway.yaml`.
@@ -36,12 +36,12 @@ docker run --rm -d \
 
 `KEELWAY_BIND_ADDR` overrides the `bind_addr` setting in `keelway.yaml` when set to a non-empty value.
 
-- In [Dockerfile](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/Dockerfile), `KEELWAY_BIND_ADDR` defaults to `0.0.0.0:8080` so the gateway listens on all container interfaces.
+- In [Dockerfile](../Dockerfile), `KEELWAY_BIND_ADDR` defaults to `0.0.0.0:8080` so the gateway listens on all container interfaces.
 - Override it at runtime to bind a different interface or port (for example, `KEELWAY_BIND_ADDR=127.0.0.1:9000`).
 
 ## Docker Compose Observability Stack
 
-Reference manifests are provided in [deploy/compose.yaml](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/deploy/compose.yaml) and [deploy/prometheus.yml](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/deploy/prometheus.yml).
+Reference manifests are provided in [deploy/compose.yaml](../deploy/compose.yaml) and [deploy/prometheus.yml](../deploy/prometheus.yml).
 
 The stack starts:
 
@@ -59,7 +59,7 @@ docker compose -f deploy/compose.yaml up -d --build
 
 ## Prometheus Alerting (`deploy/alerts.yml`)
 
-Reference Prometheus alerting rules are provided in [deploy/alerts.yml](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/deploy/alerts.yml) under the `keelway_gateway` rule group:
+Reference Prometheus alerting rules are provided in [deploy/alerts.yml](../deploy/alerts.yml) under the `keelway_gateway` rule group:
 
 - **`KeelwayUpstreamCircuitOpen`**: Fires when `keelway_circuits_open > 0` for `1m` (`severity: critical`).
 - **`KeelwayUpstreamErrorsHigh`**: Fires when `rate(keelway_upstream_errors_total[5m]) > 0.1` for `2m` (`severity: warning`).
@@ -75,7 +75,7 @@ rule_files:
 
 ## Kubernetes Deployment (`deploy/k8s/`)
 
-Hardened Kubernetes reference manifests are provided in [deploy/k8s/deployment.yaml](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/deploy/k8s/deployment.yaml) and [deploy/k8s/service.yaml](file:///Users/justinmafie/Documents/antigravity/keelway-mcp-gateway/deploy/k8s/service.yaml):
+Hardened Kubernetes reference manifests are provided in [deploy/k8s/deployment.yaml](../deploy/k8s/deployment.yaml) and [deploy/k8s/service.yaml](../deploy/k8s/service.yaml):
 
 - **Deployment (`keelway-gateway`)**:
   - Security context: `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and `seccompProfile.type: RuntimeDefault`.

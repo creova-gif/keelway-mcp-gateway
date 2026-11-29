@@ -50,3 +50,7 @@ Before opening a PR, verify:
 - [ ] No `.unwrap()`, `.expect()`, or `panic!` introduced in production paths.
 - [ ] `docs/adr/` updated if the change alters architecture, policy semantics, or trust boundaries.
 - [ ] `docs/THREAT_MODEL.md` / `SECURITY.md` reviewed if the change touches auth, secret scrubbing, or tape persistence.
+
+## Code of Conduct
+
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md).
