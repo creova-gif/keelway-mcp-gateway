@@ -286,12 +286,22 @@ async fn deny_response(
     };
     match runtime.tape.try_append(receipt) {
         Ok(true) => {}
-        Ok(false) => {
-            runtime.metrics.inc_deny_receipts_dropped();
-            tracing::warn!(reason, tool, trace_id = ?receipt_trace_id, "tape writer channel full — HTTP deny receipt dropped");
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, reason, tool, trace_id = ?receipt_trace_id, "failed to append HTTP deny receipt");
+        result => {
+            // Both Full (Ok(false)) and Closed (Err) lose the receipt — count
+            // either. Warn is sampled (1st, then every 64th) so a sustained
+            // deny flood can't amplify into unbounded log volume.
+            let total = runtime.metrics.inc_deny_receipts_dropped();
+            if total == 1 || total % 64 == 0 {
+                match result {
+                    Ok(false) => {
+                        tracing::warn!(reason, tool, trace_id = ?receipt_trace_id, dropped_total = total, "tape deny channel full — HTTP deny receipt dropped");
+                    }
+                    Err(ref err) => {
+                        tracing::warn!(error = %err, reason, tool, trace_id = ?receipt_trace_id, dropped_total = total, "failed to append HTTP deny receipt");
+                    }
+                    Ok(true) => unreachable!(),
+                }
+            }
         }
     }
     let mut resp = (status, Json(json!({ "error": reason }))).into_response();
@@ -610,23 +620,25 @@ mod tests {
 
         // Deny receipt parity: five BLOCKED/DENY receipts with the right attribution.
         // try_append is fire-and-forget, so poll until the writer thread drains
-        // the queue before asserting on the persisted tape.
+        // the queue before asserting on the persisted tape. A mid-write torn
+        // read is transient — retry within the deadline.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (receipts, verified) = loop {
             let mut receipts = Vec::new();
-            let verified = stream_receipts(&tape_path, |r| {
+            let result = stream_receipts(&tape_path, |r| {
                 receipts.push(r);
                 Ok(())
-            })?;
-            if verified.count >= 5 {
-                break (receipts, verified);
+            });
+            match result {
+                Ok(verified) if verified.count >= 5 => break (receipts, verified),
+                _ => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for deny receipts to persist"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for deny receipts to persist (got {})",
-                verified.count
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
         assert_eq!(verified.count, 5);
         assert_eq!(receipts.len(), 5);
@@ -710,6 +722,14 @@ mod tests {
             1
         );
         assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 0);
+        // A dead writer loses the receipt — the drop counter surfaces it.
+        assert_eq!(
+            runtime
+                .metrics
+                .deny_receipts_dropped
+                .load(Ordering::Relaxed),
+            1
+        );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .map_err(|e| KeelwayError::Mcp(format!("body read failed: {e}")))?;
@@ -745,12 +765,21 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(runtime.metrics.calls_denied_auth.load(Ordering::Relaxed), 1);
         assert_eq!(
+            runtime.metrics.calls_denied_policy.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
             runtime
                 .metrics
                 .deny_receipts_dropped
                 .load(Ordering::Relaxed),
             1
         );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .map_err(|e| KeelwayError::Mcp(format!("body read failed: {e}")))?;
+        let body_json: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body_json["error"], "unauthenticated");
         Ok(())
     }
 }

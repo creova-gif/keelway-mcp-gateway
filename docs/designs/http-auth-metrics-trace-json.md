@@ -51,13 +51,19 @@ was human-only output — not scriptable.
 
 ### 2. Deny-receipt parity (D11)
 
-- Best-effort `tape.append(UnsealedReceipt{...decision: Deny, reason:
+- Best-effort `tape.try_append(UnsealedReceipt{...decision: Deny, reason:
   "unauthenticated", org_id: "unknown", agent_id: "unauthenticated",
   provenance: {trace_id}})` at the /events, /p10/pending, /p10/resolve 401
   sites — the same block /mcp already runs (http.rs:312-337); `tool` = route
   label ("events", "p10-pending", "p10-resolve").
-- Best-effort but NOT silent: log `warn!` with trace_id on append error; the
-  401 is still returned regardless.
+- Drop semantics (post-review): deny receipts ride a dedicated bounded deny
+  channel (256 slots) drained best-effort — capped per fsync batch after
+  durable receipts — so a credential spray can neither backpressure request
+  handling nor occupy durable-channel slots. A full or dead channel drops
+  the receipt and increments `keelway_deny_receipts_dropped_total`
+  (`KeelwayDenyReceiptsDropped` alert); warn logging is sampled.
+- Best-effort but NOT silent: counted drops + sampled `warn!` with trace_id;
+  the deny is still returned regardless.
 - Required comment at all sites: "counter + receipt written directly because no
   DeniedAuth LiveConsoleEvent is emitted here" — prevents a future double-count
   if such an event is ever wired.
@@ -73,16 +79,17 @@ receipts}`.
   pre-tail; `public_key_provided` replaces `signatures_verified` (it reports
   key presence — a bad signature aborts before output, so the old field could
   only ever be true).
-- **Single-pass buffered emit** (ED4 — supersedes the earlier two-pass design):
-  - One `inspect_tape` pass verifies the chain AND buffers matching receipts
-    into `json_receipts` (or a bounded `VecDeque` under `--tail`), then the
-    whole payload is serialized to stdout only after verification returns
-    `Ok` — nothing on stdout on chain break, error contract preserved.
-  - Trade-off accepted at ED4: memory is O(matched receipts) rather than
-    O(1). `--tail N` bounds the buffer at N; unfiltered `--json` on a very
-    large tape can be heavy — operators should filter or use `--tail`.
-    Appends during the pass are excluded by snapshot semantics (`--follow`'s
-    job by design).
+- **Two-pass staged emit** (supersedes ED4's single-pass buffer, per review):
+  - Pass 1 verifies the chain and counts; pass 2 re-verifies while staging
+    matched receipts (or a bounded `VecDeque` under `--tail`) into a private
+    buffer, then writes the whole payload to stdout **only after** pass 2
+    completes and the count/head match pass 1 — nothing on stdout on chain
+    break or live-tape divergence, error contract preserved.
+  - Trade-offs: text (`--json` off) streams O(1) per line; `--json` memory is
+    O(matched receipts) — buffer-to-stdout is the only way to honor
+    nothing-on-stdout-on-failure. `--tail N` bounds the buffer at N.
+    Appends between passes are detected via count/head divergence and abort
+    with an error (no partial output); `--follow`'s job is live tailing.
 - Error contract: verification failure → KeelwayError on stderr, nonzero exit,
   **nothing on stdout**. Emit-phase transport failure (non-EPIPE write error)
   → stderr + nonzero, partial output possible — a distinct, documented class.

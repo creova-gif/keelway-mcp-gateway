@@ -30,17 +30,23 @@ impl SecretProvider for MapSecrets {
 /// Poll `verify_tape` until at least `want` receipts have persisted or 5s
 /// elapses. HTTP deny receipts go through the fire-and-forget `try_append`
 /// path, so assertions on the tape must wait for the writer thread to drain.
+/// A read that catches the file mid-batch-write (torn trailing line) is
+/// transient — retry it within the deadline rather than failing the test.
 async fn wait_for_tape_count(
     tape_path: &std::path::Path,
     want: u64,
 ) -> Result<keelway_engine::TapeVerification, KeelwayError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let verified = GatewayEngine::verify_tape(tape_path)?;
-        if verified.count >= want || std::time::Instant::now() >= deadline {
-            return Ok(verified);
+        match GatewayEngine::verify_tape(tape_path) {
+            Ok(verified) if verified.count >= want => return Ok(verified),
+            result => {
+                if std::time::Instant::now() >= deadline {
+                    return result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 

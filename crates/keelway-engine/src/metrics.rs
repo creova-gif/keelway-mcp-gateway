@@ -113,10 +113,11 @@ impl GatewayMetrics {
         self.calls_denied_budget.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increments `deny_receipts_dropped` (HTTP auth-deny receipts dropped
-    /// because the tape writer channel was full).
-    pub fn inc_deny_receipts_dropped(&self) {
-        self.deny_receipts_dropped.fetch_add(1, Ordering::Relaxed);
+    /// Increments `deny_receipts_dropped` (HTTP auth-deny receipts that
+    /// never reached the tape — deny channel full or writer dead). Returns
+    /// the new total so callers can log-sampling decisions on it.
+    pub fn inc_deny_receipts_dropped(&self) -> u64 {
+        self.deny_receipts_dropped.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Increments `calls_p10_approved`.

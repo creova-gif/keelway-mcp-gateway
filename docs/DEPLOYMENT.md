@@ -66,6 +66,7 @@ Reference Prometheus alerting rules are provided in [deploy/alerts.yml](file:///
 - **`KeelwayP10QueueBacklog`**: Fires when `keelway_p10_pending > 10` for `5m` (`severity: warning`).
 - **`KeelwayPolicyDenySpike`**: Fires when `rate(keelway_calls_total{outcome="denied_policy"}[5m]) > 1` for `2m` (`severity: warning`).
 - **`KeelwayAuthDenySpike`**: Fires when `rate(keelway_calls_total{outcome="denied_auth"}[5m]) > 1` for `10m` (`severity: warning`). The threshold is uncalibrated — tune it to your traffic baseline; expired-token clients can dominate `denied_auth` volume.
+- **`KeelwayDenyReceiptsDropped`**: Fires when `increase(keelway_deny_receipts_dropped_total[5m]) > 0` for `1m` (`severity: warning`). HTTP deny receipts are best-effort by design (bounded deny channel, fire-and-forget) — a nonzero drop rate means auth-deny audit evidence is being lost, typically during a credential spray or tape-writer failure. Check writer health; `denied_auth` counters still reflect attack volume.
 
 To enable these rules in Prometheus, mount `deploy/alerts.yml` into your Prometheus container and reference it under `rule_files` in `prometheus.yml`:
 

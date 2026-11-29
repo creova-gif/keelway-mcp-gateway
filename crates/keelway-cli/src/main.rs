@@ -4,6 +4,7 @@ use keelway_engine::{
     core::GatewayConfig, validate_server_alias,
 };
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
@@ -553,8 +554,11 @@ fn format_receipt_line(r: &keelway_engine::Receipt) -> String {
 
 /// Emits the `--json` payload via a second verify pass: pass 1 (in
 /// `inspect_tape_to_writer`) verified the chain and counted matches; this pass
-/// re-verifies and streams matched receipts — O(1) memory without `--tail`.
-/// A tape that diverges between passes aborts the emit with an error.
+/// re-verifies and collects matched receipts, then serializes the whole
+/// payload to `out` only after verification completes. The payload is staged
+/// in a private buffer — a mid-pass-2 chain break or tape growth between
+/// passes yields a clean error with nothing on stdout (the verified-only
+/// contract), never a truncated payload.
 fn emit_json_payload(
     args: &InspectArgs<'_>,
     out: &mut impl Write,
@@ -562,11 +566,12 @@ fn emit_json_payload(
     head_hash: &str,
     matched_count: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write!(
-        out,
+    let mut payload = String::new();
+    let _ = write!(
+        payload,
         "{{\n  \"verified_count\": {verified_count},\n  \"matched_count\": {matched_count},\n  \"public_key_provided\": {},\n  \"head_hash\": \"{head_hash}\",\n  \"receipts\": [",
         args.public_key.is_some()
-    )?;
+    );
     let mut tail_buf = args.tail.map(|n| VecDeque::with_capacity(n.min(1024)));
     let mut first = true;
     let emit = GatewayEngine::inspect_tape(args.tape, |r| {
@@ -585,16 +590,16 @@ fn emit_json_payload(
             return Ok(());
         }
         if !first {
-            write!(out, ",")?;
+            let _ = write!(payload, ",");
         }
         first = false;
-        write!(
-            out,
+        let _ = write!(
+            payload,
             "\n    {}",
             serde_json::to_string(&r).map_err(|e| {
                 keelway_engine::core::KeelwayError::Tape(format!("receipt serialize failed: {e}"))
             })?
-        )?;
+        );
         Ok(())
     })?;
     if emit.count != verified_count || emit.head_hash != head_hash {
@@ -607,24 +612,25 @@ fn emit_json_payload(
     if let Some(buf) = tail_buf {
         for r in &buf {
             if !first {
-                write!(out, ",")?;
+                let _ = write!(payload, ",");
             }
             first = false;
-            write!(
-                out,
+            let _ = write!(
+                payload,
                 "\n    {}",
                 serde_json::to_string(r).map_err(|e| {
                     keelway_engine::core::KeelwayError::Tape(format!(
                         "receipt serialize failed: {e}"
                     ))
                 })?
-            )?;
+            );
         }
     }
     if !first {
-        writeln!(out)?;
+        let _ = writeln!(payload);
     }
-    writeln!(out, "  ]\n}}")?;
+    let _ = writeln!(payload, "  ]\n}}");
+    out.write_all(payload.as_bytes())?;
     Ok(())
 }
 
