@@ -40,7 +40,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 signal-hook = "0.3"
-sqlparser = "0.53"
+sqlparser = "0.64"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
