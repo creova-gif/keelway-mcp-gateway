@@ -74,6 +74,54 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Print the Bosun companion glyph (same identity as the Keelway dev app)
+    Companion {
+        #[arg(long, value_enum, default_value_t = CompanionStateArg::Idle)]
+        state: CompanionStateArg,
+    },
+}
+
+/// Companion states shared with the Keelway dev-app Bosun identity.
+/// The CLI never invents execution state — callers pass the real
+/// lifecycle state they observed; there is no auto-detection.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CompanionStateArg {
+    Idle,
+    Planning,
+    AwaitingApproval,
+    Executing,
+    Verifying,
+    Completed,
+    Failed,
+    Offline,
+}
+
+impl CompanionStateArg {
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Idle => "·",
+            Self::Planning => "≈",
+            Self::AwaitingApproval => "◉",
+            Self::Executing => "●",
+            Self::Verifying => "◈",
+            Self::Completed => "✓",
+            Self::Failed => "✗",
+            Self::Offline => "○",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Planning => "planning",
+            Self::AwaitingApproval => "awaiting approval",
+            Self::Executing => "executing",
+            Self::Verifying => "verifying",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Offline => "offline",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -460,6 +508,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 println!("  key_id:        {key_id}");
                 println!("  verifying_key: {verifying_key_hex}");
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Companion { state } => {
+            println!("Bosun — Keelway engineering companion");
+            println!("┌─────┐ ═══{}═══ └─────┘", state.glyph());
+            println!("state: {}", state.label());
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1611,6 +1665,31 @@ mod tests {
 
     fn os_args(items: &[&std::ffi::OsStr]) -> Vec<OsString> {
         items.iter().map(|s| (*s).to_os_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn cli_companion_prints_bosun_glyph() -> Result<(), Box<dyn std::error::Error>> {
+        // Default state is idle.
+        let cli = Cli::try_parse_from(os_args(&["keelway".as_ref(), "companion".as_ref()]))?;
+        assert_eq!(run(cli).await?, ExitCode::SUCCESS);
+
+        // Every advertised state parses and maps to a distinct glyph.
+        let mut glyphs = std::collections::HashSet::new();
+        for state in CompanionStateArg::value_variants() {
+            let Some(name) = state.to_possible_value().map(|v| v.get_name().to_string()) else {
+                continue;
+            };
+            let cli = Cli::try_parse_from(os_args(&[
+                "keelway".as_ref(),
+                "companion".as_ref(),
+                "--state".as_ref(),
+                name.as_ref(),
+            ]))?;
+            assert_eq!(run(cli).await?, ExitCode::SUCCESS);
+            glyphs.insert(state.glyph());
+        }
+        assert_eq!(glyphs.len(), 8, "each state must have a distinct glyph");
+        Ok(())
     }
 
     #[tokio::test]
