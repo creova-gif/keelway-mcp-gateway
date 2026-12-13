@@ -2026,7 +2026,8 @@ permit(
             "agent_id": "jwt-agent",
             "roles": ["developer"]
         }),
-        &EncodingKey::from_secret(hs256_secret.as_bytes()),
+        &EncodingKey::from_secret(hs256_secret.as_bytes())
+            .map_err(|e| KeelwayError::Auth(e.to_string()))?,
     )
     .map_err(|e| KeelwayError::Auth(e.to_string()))?;
 
@@ -2853,7 +2854,8 @@ async fn http_auth_failures_increment_denied_auth_metric() -> Result<(), Keelway
             "agent_id": "jwt-agent",
             "roles": ["p10-approver"]
         }),
-        &EncodingKey::from_secret(jwt_signing.as_bytes()),
+        &EncodingKey::from_secret(jwt_signing.as_bytes())
+            .map_err(|e| KeelwayError::Auth(e.to_string()))?,
     )
     .map_err(|e| KeelwayError::Auth(e.to_string()))?;
     let resp_expired = client

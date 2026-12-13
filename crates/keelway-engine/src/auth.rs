@@ -96,7 +96,10 @@ impl JwtVerifier {
                     "jwt hs256_secret must be at least {MIN_HS256_SECRET_BYTES} bytes"
                 )));
             }
-            Some(secret) => Some(DecodingKey::from_secret(secret.as_bytes())),
+            Some(secret) => Some(
+                DecodingKey::from_secret(secret.as_bytes())
+                    .map_err(|e| KeelwayError::Config(format!("invalid HS256 secret: {e}")))?,
+            ),
             None => None,
         };
 
@@ -464,7 +467,8 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes())
+                .unwrap_or_else(|e| panic!("invalid HS256 encoding key: {e}")),
         )
         .unwrap_or_default()
     }
