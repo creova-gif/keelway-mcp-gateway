@@ -1,3 +1,6 @@
+> **Field survey** — an exploration, not a shipping product.
+> The instruments that came out of this practice: [`keelway-verify`](https://github.com/creova-gif/keelway/tree/main/pkgs/keelway-evidence) · [`attestline`](https://github.com/creova-gif/attestline)
+
 # Keelway MCP Gateway
 
 [![CI](https://github.com/creova-gif/keelway-mcp-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/creova-gif/keelway-mcp-gateway/actions/workflows/ci.yml)
