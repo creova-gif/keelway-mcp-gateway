@@ -131,3 +131,11 @@ See [benchmarks/competitor-dx-notes.md](benchmarks/competitor-dx-notes.md) for m
 - **Security Policy & Disclosure:** [SECURITY.md](SECURITY.md)
 - **Contributing & Quality Gates:** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **License:** [Apache-2.0](LICENSE)
+
+## Try it on Glama
+
+[![Keelway MCP Gateway MCP server](https://glama.ai/mcp/servers/creova-gif/keelway-mcp-gateway/badges/score.svg)](https://glama.ai/mcp/servers/creova-gif/keelway-mcp-gateway)
+
+On the [Glama listing](https://glama.ai/mcp/servers/creova-gif/keelway-mcp-gateway) you can browse this server's tools, check its quality score, and test it online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing.
+
+---
