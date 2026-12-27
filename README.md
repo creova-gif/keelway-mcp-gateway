@@ -7,6 +7,8 @@
 [![Release](https://img.shields.io/github/v/release/creova-gif/keelway-mcp-gateway)](https://github.com/creova-gif/keelway-mcp-gateway/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-creova-gif-keelway-mcp-gateway-bdb1246b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-creova-gif-keelway-mcp-gateway-bdb1246b)
+
 
 Keelway is a single-binary, fail-closed Rust execution gateway and offline policy testbench for autonomous AI agents interacting with Model Context Protocol (MCP) servers. It federates local `stdio` and remote Streamable HTTP (`/mcp`) servers behind one authenticated boundary, enforces two-stage deterministic authorization (typed argument validators + schema-validated Amazon Cedar), scrubs gateway-managed credentials from all egress paths, and records every decision to a SHA-256 hash-chained execution tape.
 
